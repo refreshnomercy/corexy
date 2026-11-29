@@ -4,7 +4,7 @@ DNBM 3.1 是基于 STM32F103、双 CAN 闭环步进驱动器、淘晶驰串口�
 
 ## 从哪里开始
 
-完整下载包见 [DNBM 3.1 Release](https://github.com/13406349j-alt/corexy/releases/tag/dnbm-3.1-20261129)。
+本次源码快照见 [DNBM 3.1 版本标签](https://github.com/refreshnomercy/corexy/tree/dnbm-3.1-20261129)。发布附件见仓库的 [Releases](https://github.com/refreshnomercy/corexy/releases) 页面。
 
 | 设备 | 直接使用 | 修改源码 |
 | --- | --- | --- |
