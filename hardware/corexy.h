@@ -16,7 +16,10 @@ extern "C" {
 #define COREXY_SWAP_XY    0u /* 本机实测轴系，不用交换XY修正方向 */
 #define COREXY_X_SIGN    (-1) /* +X：A/B方向均为1 */
 #define COREXY_Y_SIGN    (-1) /* +Y：A=1、B=0 */
-#define COREXY_BOUND_CURRENT_MA 200u /* 相电流mA，严格大于阈值才累计 */
+#define COREXY_BOUND_CURRENT_MA 200u /* 自检碰边相电流mA，严格大于才累计 */
+#define COREXY_MOVE_CURRENT_MA  300u /* 普通定位低速试运行门限；本次实测219mA，待整段验证 */
+#define COREXY_JOG_CURRENT_MA   600u /* 仅连续摇杆运动的软件过流门限 */
+#define COREXY_WRITING_CURRENT_MA 1500u /* 用户指定的连续写字软件停机阈值；不是驱动限流 */
 
 #define PULLEY_CIRC_MM    40.0f /* GT2 20T带轮 */
 #define PULSE_PER_MM      1280.0f /* 200整步×256细分 / 带轮周长 */
@@ -26,7 +29,7 @@ extern "C" {
 #define COREXY_X_MAX_MM   170.0f /* 标称参考，不用于限制标定行程 */
 #define COREXY_Y_MAX_MM   150.0f
 
-#define CAL_SAFE_MARGIN_MM 3.0f /* 标定后远端墙面的额外余量 */
+#define CAL_SAFE_MARGIN_MM 1.0f /* 标定后远端墙面的最小余量（已解除原3mm保守边距） */
 
 #define ENC_COUNTS_PER_MM  (65536.0f / PULLEY_CIRC_MM) /* 编码器计数，与命令脉冲分开 */
 
@@ -50,9 +53,14 @@ typedef enum
 
 #define COREXY_POSITION_TOL_MM 0.5f /* 到位验收容差，不是整机精度承诺 */
 #define COREXY_SETTLE_MS       120u
+#define COREXY_CAL_PROBE_FEED  30.0f /* mm/s，自检摸边速度 */
+#define COREXY_JOG_MAX_FEED    75.0f /* mm/s，摇杆满偏速度 */
 
 uint8_t corexy_request_axis_move(float x, float y, float feed);
 uint8_t corexy_request_line_move(float x, float y, float feed);
+uint8_t corexy_request_path_move(const uint16_t xy100[][2], uint16_t count,
+                                  float feed, float acceleration, uint8_t end_pen);
+void corexy_set_jog_velocity(float vx, float vy);
 uint8_t corexy_request_motor_move(uint8_t motor, int32_t pulse, uint16_t rpm);
 CoreXY_MoveState_t corexy_get_move_state(void);
 void corexy_get_actual_pos(float *x, float *y);
@@ -76,6 +84,11 @@ uint8_t corexy_move_busy(void); /* 准备或实际运动/停稳验收期间为1 
 uint32_t corexy_get_move_ms(void); /* 普通直线为含加减速的规划时长，自检为巡航标称时间 */
 
 CoreXY_CalState_t corexy_home_and_calibrate(void); /* 阻塞自检，成功建立原点及软限位 */
+CoreXY_CalState_t corexy_home_saved(void); /* Saved travel, -X/-Y only; never trust old origin. */
+CoreXY_CalState_t corexy_home_saved_at_boot(void); /* Boot keeps the installation PWM. */
+uint8_t corexy_get_saved_area(float *x_max, float *y_max);
+uint8_t corexy_is_origin_only(void);
+void corexy_cancel_calibration(void); /* 自检协作检查点处理S：卸力并禁止继续下一腿 */
 CoreXY_CalState_t corexy_get_cal_state(void);
 void    corexy_get_area(float *x_max, float *y_max);
 uint8_t corexy_is_calibrated(void);
@@ -88,6 +101,7 @@ uint8_t corexy_get_a_flag(void);
 uint8_t corexy_get_b_flag(void);
 
 uint16_t corexy_get_a_current(void);
+uint16_t corexy_get_current_limit(void); /* 当前任务的电流判据；不是驱动器限流值 */
 uint16_t corexy_get_b_current(void);
 uint32_t corexy_get_a_cur_count(void);
 uint32_t corexy_get_b_cur_count(void);

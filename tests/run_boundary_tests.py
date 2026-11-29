@@ -38,7 +38,7 @@ cases = [
     'permanent loss of both retreat positions must stop with BR=3',
     'retreat toward the wall must fail actual displacement verification',
     '20ms polling stops sustained overcurrent contact within 80ms after cruise',
-    'wall-loaded encoder reference must not misjudge a correctly executed 5mm retreat',
+    'wall-loaded encoder reference must not misjudge a correctly executed 1mm retreat',
     'missing stopped-position baseline must prevent retreat startup',
 ]
 dll = ctypes.CDLL(str(Path(__file__).with_name('boundary_harness.dll')))

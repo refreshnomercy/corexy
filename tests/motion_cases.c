@@ -85,8 +85,9 @@ __declspec(dllexport) int run_motion_case(int which)
   }
   if(which==5)
   {
-    if(!launch_target(2,2)) return 0;
-    amps[0]=201; motion_run(2000);
+    /* A short but slow move remains active beyond the 500 ms current grace. */
+    if(!Motion_SubmitXY(2,2,5,"TEST")) return 0;
+    amps[0]=COREXY_MOVE_CURRENT_MA+1u; motion_run(2000);
     return motion_fault(1);
   }
   if(which==6 || which==7)
@@ -280,6 +281,35 @@ static void app_run(uint32_t duration)
   uint32_t t0=tick;
   while(tick-t0<duration && Motion_IsBusy()) { App_Poll(); HAL_Delay(10); }
 }
+static void manual_panel(uint8_t action)
+{
+  uint8_t frame[] = {0x55, 0x4D, action, 0xFF, 0xFF, 0xFF};
+  unsigned int i;
+  for (i = 0; i < sizeof(frame); ++i)
+  { *host_uart_rx[1] = frame[i]; HAL_UART_RxCpltCallback(&huart2); }
+}
+static void manual_jog(uint16_t x, uint16_t y)
+{
+  uint8_t frame[] = {0x55, 0x4A, (uint8_t)x, (uint8_t)(x >> 8),
+                     (uint8_t)y, (uint8_t)(y >> 8), 0xFF, 0xFF, 0xFF};
+  unsigned int i;
+  for (i = 0; i < sizeof(frame); ++i)
+  { *host_uart_rx[1] = frame[i]; HAL_UART_RxCpltCallback(&huart2); }
+}
+static void hold_jog(uint16_t x, uint16_t y, uint32_t duration)
+{
+  uint32_t start = tick, last_frame = tick - 80u;
+  while (tick - start < duration)
+  {
+    if (tick - last_frame >= 80u)
+    {
+      manual_jog(x, y);
+      last_frame = tick;
+    }
+    App_Poll(); HAL_Delay(10u);
+  }
+}
+
 __declspec(dllexport) int run_app_case(int which)
 {
   int i;
@@ -368,15 +398,23 @@ __declspec(dllexport) int run_app_case(int which)
   if(which==11)
   {
     if(!launch_target(100,80)) return 0;
-    App_HandleKey(KEY1_PRESS);
+    App_HandleKey(KEY1_PRESS,0u);
     return corexy_move_busy() && starts==1 && corexy_is_calibrated() && console_contains("CAL REJECT");
   }
   if(which==12)
   {
-    App_HandleKey(KEY2_PRESS);
-    if(starts || !Motion_IsBusy()) return 0;
-    app_run(6000);
-    return !Motion_IsBusy() && actual_near(0,10) && console_contains("POS DONE");
+    Magnet_Init();
+    corexy_clear_area();
+    host_key = KEY2_PRESS; App_Poll();
+    if (!Magnet_IsOn() || !console_contains("KEY2 MAG PA1=HIGH")) return 0;
+    App_Poll();
+    if (!Magnet_IsOn()) return 0;
+    host_key = KEY2_PRESS; App_Poll();
+    if (Magnet_IsOn() || !console_contains("KEY2 MAG PA1=LOW")) return 0;
+    bluetooth_receive("M1\r"); BT_Poll();
+    if (!Magnet_IsOn()) return 0;
+    host_key = KEY2_PRESS; App_Poll();
+    return !Magnet_IsOn() && !Motion_IsBusy() && !starts;
   }
   if(which==13)
   {
@@ -452,6 +490,256 @@ __declspec(dllexport) int run_app_case(int which)
     }
     return host_path_error<0.5f && s_sequence==(uint32_t)count &&
       console_contains(which==21 ? "POS DONE ID=4" : "POS DONE ID=12");
+  }
+  if (which == 23)
+  {
+    host_gpio_a.odr = GPIO_PIN_1;
+    host_pa1_output_initialized_low = 0u;
+    Magnet_Init();
+    if (!host_pa1_output_initialized_low || Magnet_IsOn()) return 0;
+    corexy_clear_area();
+    bluetooth_receive("M1\r"); BT_Poll();
+    if (!Magnet_IsOn() || !console_contains("MAG PA1=HIGH")) return 0;
+    bluetooth_receive("M?\r"); BT_Poll();
+    if (!Magnet_IsOn()) return 0;
+    bluetooth_receive("M0\r"); BT_Poll();
+    return !Magnet_IsOn() && console_contains("MAG PA1=LOW") && !Motion_IsBusy() && !starts;
+  }
+  if (which == 24)
+  {
+    Magnet_Init();
+    bluetooth_receive("M\rM2\rM1junk\rM 1\rM?\r"); BT_Poll();
+    return !Magnet_IsOn() && console_contains("CMD REJECT: use M1, M0, or M?") &&
+      console_contains("MAG PA1=LOW") && !Motion_IsBusy();
+  }
+  if (which == 25)
+  {
+    Magnet_Init();
+    corexy_clear_area();
+    bluetooth_receive("T5\r\n"); BT_Poll();
+    if (host_servo_target != 5u || host_servo_writes != 1u ||
+        !console_contains("SERVO TARGET=5\r\n")) return 0;
+    bluetooth_receive("t40\nT?\r"); BT_Poll();
+    if (host_servo_target != 40u || host_servo_writes != 2u ||
+        !console_contains("SERVO TARGET=40\r\n")) return 0;
+    bluetooth_receive("T0\r"); BT_Poll();
+    return host_servo_target == 0u && host_servo_writes == 3u &&
+      console_contains("SERVO TARGET=0\r\n") && !Motion_IsBusy() && !starts && !Magnet_IsOn();
+  }
+  if (which == 26)
+  {
+    bluetooth_receive("T\rT-1\rT41\rT5.5\rT5junk\rT?junk\rT999999\r"); BT_Poll();
+    if (host_servo_writes || host_servo_target != 0u ||
+        !console_contains("SERVO REJECT: use TU TD T+ T- TSU TSD T? or T0..T40")) return 0;
+    s_cal_requested = 1u;
+    bluetooth_receive("T5\r"); BT_Poll();
+    if (host_servo_writes || !console_contains("CMD REJECT: calibration active/pending")) return 0;
+    s_cal_requested = 0u; host_servo_available = 0u;
+    bluetooth_receive("T5\r"); BT_Poll();
+    return !host_servo_writes && host_servo_target == 0u &&
+      console_contains("SERVO REJECT: driver unavailable") && !Motion_IsBusy() && !starts;
+  }
+  if (which == 27)
+  {
+    Magnet_Init();
+    HAL_GPIO_WritePin(B2_GPIO_Port, B2_Pin, GPIO_PIN_SET);
+    bluetooth_receive("K?\r"); BT_Poll();
+    if (!console_contains("KEY2 PA5=HIGH\r\n") || Magnet_IsOn()) return 0;
+    HAL_GPIO_WritePin(B2_GPIO_Port, B2_Pin, GPIO_PIN_RESET);
+    bluetooth_receive("k?\rK1\rK?junk\r"); BT_Poll();
+    return console_contains("KEY2 PA5=LOW\r\n") && console_contains("CMD REJECT: use K?") &&
+      !Magnet_IsOn() && !Motion_IsBusy() && !starts;
+  }
+  if (which == 28)
+  {
+    Magnet_Init();
+    corexy_clear_area();
+    bluetooth_receive("T-\rTSD\rTU\rT+\rTSU\r"); BT_Poll();
+    if (host_servo_writes != 3u || host_servo_limit[0] != 685u || host_servo_limit[1] != 635u ||
+        !console_contains("SERVO US=685 UP=685 DOWN=635\r\n")) return 0;
+    bluetooth_receive("TUjunk\rTSDjunk\rTD\r"); BT_Poll();
+    if (host_servo_writes != 4u || host_servo_pulse != 635u) return 0;
+    bluetooth_receive("TU\r"); BT_Poll();
+    return host_servo_writes == 5u && host_servo_pulse == 685u &&
+      !Motion_IsBusy() && !starts && !Magnet_IsOn();
+  }
+  if (which == 29)
+  {
+    const uint8_t on[] = "bMag.txt=\"\xD2\xD1\xCE\xFC\xBA\xCF\"\xFF\xFF\xFF";
+    const uint8_t off[] = "bMag.txt=\"\xD2\xD1\xCA\xCD\xB7\xC5\"\xFF\xFF\xFF";
+    Magnet_Init();
+    manual_panel(TJC_PANEL_MAGNET_TOGGLE); App_Poll();
+    if (!Magnet_IsOn() || host_screen_tx_len != sizeof(on) - 1) return 0;
+    for (i = 0; i < sizeof(on) - 1; ++i) if (host_screen_tx[i] != on[i]) return 0;
+    bluetooth_receive("M0\r"); App_Poll();
+    manual_panel(TJC_PANEL_MAGNET_STATUS); App_Poll();
+    if (Magnet_IsOn() || host_screen_tx_len != sizeof(off) - 1) return 0;
+    for (i = 0; i < sizeof(off) - 1; ++i) if (host_screen_tx[i] != off[i]) return 0;
+    manual_panel(TJC_PANEL_SERVO_UP); App_Poll();
+    if (host_servo_pulse != 660u) return 0;
+    manual_panel(TJC_PANEL_SERVO_DOWN); App_Poll();
+    return host_servo_pulse == 500u && host_servo_writes == 2u && !Motion_IsBusy();
+  }
+  if (which == 30)
+  {
+    manual_jog(115, 247); App_Poll();
+    manual_jog(215, 247); App_Poll();
+    manual_jog(800, 147); App_Poll();
+    if (s_sequence || Motion_IsBusy()) return 0;
+    manual_jog(285, 177); manual_jog(0, 0); App_Poll();
+    if (s_sequence || Motion_IsBusy()) return 0;
+    corexy_clear_area();
+    manual_jog(285, 177); App_Poll();
+    return !Motion_IsBusy() && !s_sequence && !starts;
+  }
+  if (which == 31)
+  {
+    float x, y, release_x;
+    hold_jog(285, 177, 650u);
+    corexy_get_actual_pos(&x, &y);
+    if (!Motion_IsBusy() || s_sequence || x < 10.0f || host_fabsf(x - y) > 0.1f || s_pos_ack[1]) return 0;
+    release_x = x;
+    manual_jog(0, 0); App_Poll(); app_run(1000u);
+    corexy_get_actual_pos(&x, &y);
+    return !Motion_IsBusy() && corexy_is_calibrated() && !s_has_pending &&
+           x >= release_x && x < release_x + 16.0f && console_contains("JOG STOP");
+  }
+  if (which == 32)
+  {
+    float x0, x1, x2, y, previous;
+    uint32_t t0, frame_tick;
+    hold_jog(245, 247, 650u);
+    corexy_get_actual_pos(&x0, &y);
+    previous = physical[0];
+    t0 = frame_tick = tick;
+    manual_jog(245, 247);
+    while (tick - t0 < 400u)
+    {
+      if (tick - frame_tick >= 80u) { manual_jog(245, 247); frame_tick = tick; }
+      App_Poll(); HAL_Delay(10u);
+      if (physical[0] >= previous || !running[0] || !running[1]) return 0;
+      previous = physical[0];
+    }
+    corexy_get_actual_pos(&x1, &y);
+    t0 = tick;
+    hold_jog(410, 247, 400u); /* beyond old radius, still in the same direction */
+    corexy_get_actual_pos(&x2, &y);
+    return Motion_IsBusy() && (x1 - x0) > 27.0f &&
+           host_fabsf((x2 - x1) * 1000.0f / (float)(tick - t0) - COREXY_JOG_MAX_FEED) < 4.0f &&
+           host_fabsf(y) < 0.1f && !console_contains("JOG STOP");
+  }
+  if (which == 33)
+  {
+    float x, y, last_x;
+    hold_jog(355, 247, 850u);
+    corexy_get_actual_pos(&last_x, &y);
+    app_run(1200u);
+    corexy_get_actual_pos(&x, &y);
+    /* Full-rate travel during the watchdog interval, then the ramp to zero. */
+    return !Motion_IsBusy() && corexy_is_calibrated() && x > last_x && x < last_x + 40.0f &&
+           console_contains("JOG STOP") && console_contains("JOG INPUT TIMEOUT");
+  }
+  if (which == 34)
+  {
+    float x, y;
+    s_x_max = 80.0f;
+    hold_jog(355, 247, 3500u);
+    corexy_get_actual_pos(&x, &y);
+    if (Motion_IsBusy() || !corexy_is_calibrated() || x < 79.8f || x > 80.001f) return 0;
+    starts0 = starts;
+    hold_jog(355, 247, 450u);
+    if (Motion_IsBusy() || starts != starts0) return 0;
+    hold_jog(75, 247, 400u);
+    corexy_get_actual_pos(&x, &y);
+    return Motion_IsBusy() && x < 77.0f && corexy_is_calibrated();
+  }
+  if (which == 35)
+  {
+    hold_jog(355, 247, 300u);
+    if (corexy_get_current_limit() != COREXY_JOG_CURRENT_MA) return 0;
+    amps[0] = COREXY_JOG_CURRENT_MA;
+    hold_jog(355, 247, 150u);
+    if (!Motion_IsBusy() || !corexy_is_calibrated()) return 0;
+    amps[0] = COREXY_JOG_CURRENT_MA + 1u;
+    hold_jog(355, 247, 150u);
+    return motion_fault(BOUND_BY_CURRENT) && console_contains("TH=600") &&
+           corexy_get_current_limit() == COREXY_MOVE_CURRENT_MA;
+  }
+  if (which == 36)
+  {
+    hold_jog(355, 247, 300u);
+    starts0 = starts;
+    ack_mask = 1u;
+    hold_jog(355, 247, 300u);
+    return starts == starts0 && motion_fault(BOUND_NO_MOTION_ACK);
+  }
+  if (which == 37)
+  {
+    hold_jog(355, 247, 300u);
+    current_mask = 1u;
+    hold_jog(355, 247, 500u);
+    return motion_fault(BOUND_BAD_FEEDBACK);
+  }
+  if (which == 38)
+  {
+    float x, y;
+    hold_jog(355, 247, 500u);
+    if (Motion_SubmitXY(100, 100, 20, "TEST")) return 0;
+    manual_jog(215, 247); App_Poll(); app_run(1000u);
+    corexy_get_actual_pos(&x, &y);
+    if (Motion_IsBusy() || !corexy_is_calibrated() || x <= 3.0f) return 0;
+    if (!Motion_SubmitXY(15, 10, 20, "TEST")) return 0;
+    app_run(2500u);
+    return actual_near(15, 10);
+  }
+  if (which == 39)
+  {
+    /* Center/release arrives before the first target: do not twitch. */
+    manual_jog(355, 247); App_Poll();
+    manual_jog(0, 0); App_Poll(); app_run(600u);
+    return !starts && !Motion_IsBusy() && corexy_is_calibrated();
+  }
+  if (which == 40)
+  {
+    float x0, x1, y;
+    hold_jog(355, 247, 900u);
+    corexy_get_actual_pos(&x0, &y);
+    hold_jog(75, 247, 1350u);
+    corexy_get_actual_pos(&x1, &y);
+    return Motion_IsBusy() && corexy_is_calibrated() && x1 < x0 - 2.0f &&
+           host_fabsf(y) < 0.1f && !console_contains("JOG STOP");
+  }
+  if (which == 41)
+  {
+    hold_jog(355, 247, 400u);
+    starts0 = starts;
+    manual_jog(355, 247); bluetooth_receive("S\r"); App_Poll();
+    hold_jog(355, 247, 400u);
+    return starts == starts0 && !Motion_IsBusy() && !corexy_is_calibrated() &&
+           !running[0] && !running[1] && corexy_get_move_state() == COREXY_MOVE_STOPPED;
+  }
+  if (which == 42)
+  {
+    float x0, x1, y;
+    uint32_t t0;
+    hold_jog(355, 247, 650u);
+    corexy_get_actual_pos(&x0, &y);
+    t0 = tick;
+    hold_jog(355, 247, 500u);
+    corexy_get_actual_pos(&x1, &y);
+    if (!Motion_IsBusy() || (x1 - x0) * 1000.0f / (float)(tick - t0) < 71.0f ||
+        host_fabsf(y) > 0.1f) return 0;
+    manual_jog(0, 0); App_Poll(); app_run(1300u);
+    corexy_get_actual_pos(&x0, &y);
+    return !Motion_IsBusy() && corexy_is_calibrated() && x0 >= x1 && x0 < x1 + 24.0f;
+  }
+  if (which == 43)
+  {
+    hold_jog(355, 247, 650u);
+    if (!Motion_IsBusy()) return 0;
+    skew_motor = 3u;
+    hold_jog(355, 247, 250u);
+    return motion_fault(BOUND_NOT_STRAIGHT);
   }
   return 0;
 }

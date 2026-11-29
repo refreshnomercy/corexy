@@ -186,6 +186,10 @@ void SysTick_Handler(void)
 
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
+  {
+    extern void ProgressLights_Tick(uint32_t now_ms);
+    ProgressLights_Tick(HAL_GetTick());
+  }
   /* USER CODE BEGIN SysTick_IRQn 1 */
 
   /* USER CODE END SysTick_IRQn 1 */
@@ -229,6 +233,8 @@ void USB_LP_CAN1_RX0_IRQHandler(void)
 /* USER CODE BEGIN 1 */
 extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart1;
+extern UART_HandleTypeDef huart3;
+extern void Chess_Usart3Irq(void);
 
 /* 蓝牙接收中断，短ACK等待期间也持续接收停止命令。 */
 void USART1_IRQHandler(void)
@@ -242,5 +248,10 @@ void USART1_IRQHandler(void)
 void USART2_IRQHandler(void)
 {
   HAL_UART_IRQHandler(&huart2);
+}
+
+void USART3_IRQHandler(void)
+{
+  Chess_Usart3Irq();
 }
 /* USER CODE END 1 */

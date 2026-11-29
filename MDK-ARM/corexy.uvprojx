@@ -275,7 +275,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0x10000</Size>
+                <Size>0xf000</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>
@@ -336,7 +336,7 @@
             <v6Rtti>0</v6Rtti>
             <VariousControls>
               <MiscControls></MiscControls>
-              <Define>USE_HAL_DRIVER,STM32F103xB</Define>
+              <Define>USE_HAL_DRIVER,STM32F103xB,SERVO_FLASH_CALIBRATION,COREXY_FLASH_TRAVEL,SERVO_DEFAULT_UP_US=2250,SERVO_DEFAULT_DOWN_US=1975,SERVO_STARTUP_US=2250,SERVO_BOOT_LIFT_DELAY_MS=0,SERVO_BOOT_LIFT_US=2250,SERVO_CALIBRATION_TAG=0x5344</Define>
               <Undefine></Undefine>
               <IncludePath>../Core/Inc;../Drivers/STM32F1xx_HAL_Driver/Inc/Legacy;../Drivers/STM32F1xx_HAL_Driver/Inc;../Drivers/CMSIS/Device/ST/STM32F1xx/Include;../Drivers/CMSIS/Include;../hardware;../hardware/Emm_v5</IncludePath>
             </VariousControls>
@@ -936,6 +936,31 @@
               <FileName>line_plan.c</FileName>
               <FileType>1</FileType>
               <FilePath>../hardware/line_plan.c</FilePath>
+            </File>
+            <File>
+              <FileName>servo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../hardware/servo.c</FilePath>
+            </File>
+            <File>
+              <FileName>travel_store.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../hardware/travel_store.c</FilePath>
+            </File>
+            <File>
+              <FileName>magnet.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../hardware/magnet.c</FilePath>
+            </File>
+            <File>
+              <FileName>chess.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../hardware/chess.c</FilePath>
+            </File>
+            <File>
+              <FileName>progress_lights.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../variants/progress_lights/progress_lights.c</FilePath>
             </File>
           </Files>
         </Group>

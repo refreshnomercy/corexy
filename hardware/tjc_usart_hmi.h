@@ -22,14 +22,33 @@ typedef enum
     TJC_EVENT_NONE = 0,
     TJC_EVENT_OK,
     TJC_EVENT_TOUCH,
-    TJC_EVENT_POSITION_REQUEST
+    TJC_EVENT_POSITION_REQUEST,
+    TJC_EVENT_CALIBRATE,
+    TJC_EVENT_PANEL_ACTION,
+    TJC_EVENT_JOYSTICK,
+    TJC_EVENT_CHESS_PLACE,
+    TJC_EVENT_CHESS_START,
+    TJC_EVENT_CHESS_CONFIRM,
+    TJC_EVENT_CHESS_CANCEL
 } TJC_EventType_t;
+
+enum
+{
+    TJC_PANEL_MAGNET_TOGGLE = 1,
+    TJC_PANEL_SERVO_UP,
+    TJC_PANEL_SERVO_DOWN,
+    TJC_PANEL_MAGNET_STATUS
+};
 
 typedef struct
 {
     TJC_EventType_t type;
     uint16_t x;
     uint16_t y;
+    uint8_t sid;
+    uint8_t mode; /* 0/1: center/specified for place, machine/player black for game */
+    uint8_t targets[4]; /* black1, white1, black2, white2 */
+    uint8_t first; /* 0: automatic or player first */
 } TJC_Event_t;
 
 uint8_t tjc_take_event(TJC_Event_t *event);
@@ -40,6 +59,19 @@ uint8_t tjc_send_txt(char *objname, char *attribute, char *txt);
 uint8_t tjc_send_val(char *objname, char *attribute, int val);
 uint8_t tjc_send_nstring(char *str, unsigned char str_length);
 uint8_t tjc_send_position(uint16_t px, uint16_t py, uint8_t valid);
+
+typedef enum
+{
+    TJC_CHESS_TX_IDLE = 0,
+    TJC_CHESS_TX_PENDING,
+    TJC_CHESS_TX_COMPLETE,
+    TJC_CHESS_TX_ABORTED
+} TJC_ChessTxResult_t;
+
+/* One UART transfer, with FF FF FF after each command. Game uses step=-1. */
+uint8_t tjc_send_chess_snapshot(uint8_t sid, uint32_t board, uint8_t state,
+                                int32_t ms, int8_t step);
+TJC_ChessTxResult_t tjc_chess_tx_result(void);
 
 void     initRingBuffer(void);
 void     write1ByteToRingBuffer(uint8_t data);

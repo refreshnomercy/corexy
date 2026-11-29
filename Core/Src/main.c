@@ -9,6 +9,9 @@
 
 /* USER CODE BEGIN Includes */
 #include "app.h"
+#include "magnet.h"
+#include "servo.h"
+#include "../../variants/progress_lights/progress_lights.h"
 /* USER CODE END Includes */
 
 void SystemClock_Config(void);
@@ -17,6 +20,9 @@ void SystemClock_Config(void);
 int main(void)
 {
   HAL_Init();
+  /* USER CODE BEGIN Init */
+  Magnet_Init();
+  /* USER CODE END Init */
   SystemClock_Config();
 
   MX_GPIO_Init();
@@ -26,7 +32,21 @@ int main(void)
   MX_USART2_UART_Init();
   MX_USART3_UART_Init();
 
+  /* 3 颗 PB6 RGB 紫色呼吸/进度灯 */
+  {
+    const ProgressLightColor progress_color = {76, 8, 120};
+    uint32_t progress_timer_hz = HAL_RCC_GetPCLK1Freq();
+    if ((RCC->CFGR & RCC_CFGR_PPRE1) != RCC_CFGR_PPRE1_DIV1)
+      progress_timer_hz *= 2u;
+    (void)ProgressLights_Init(progress_timer_hz, progress_color, HAL_GetTick());
+  }
+
   /* USER CODE BEGIN 2 */
+  /* Use the configured installation pulse; do not run the two-step servo test. */
+  if (Servo_Init() != HAL_OK)
+  {
+    Error_Handler();
+  }
   App_Init();
   /* USER CODE END 2 */
 

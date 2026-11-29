@@ -3,6 +3,8 @@
 #include "bt.h"
 #include "Buzzer.h"
 #include "line_plan.h"
+#include "travel_store.h"
+#include "servo.h"
 #include <math.h>
 
 #define FEEDBACK_TIMEOUT_MS    1000u
@@ -25,8 +27,10 @@ static struct
 } s_corexy;
 
 static CoreXY_CalState_t s_cal_state = COREXY_CAL_IDLE;
+static uint8_t s_cal_cancelled = 0u;
 static float s_x_max = 0.0f;
 static float s_y_max = 0.0f;
+static uint8_t s_origin_only = 0u;
 
 static uint8_t s_enabled = 1u; /* 软件运动门禁 */
 
@@ -68,12 +72,12 @@ static int32_t cmd_to_enc(int32_t cmd_pulses)
 }
 
 #define BOUND_CUR_MA       COREXY_BOUND_CURRENT_MA
-#define BOUND_GRACE_MS     300u /* 起步屏蔽 */
+#define BOUND_GRACE_MS     500u /* 起步屏蔽 */
 #define BOUND_CONFIRM_N    3u /* 每轴连续不同电流包数 */
 #define BOUND_POLL_MS      20u /* 探测/回退轮询节拍 */
 #define BOUND_FRESH_PKTS   2u /* 仅使用本段开始后收到的新电流 */
 #define BOUND_COOL_MS      400u /* 回退后的边界冷却 */
-#define BOUND_RETREAT_MM   5.0f
+#define BOUND_RETREAT_MM   1.0f /* 解除原5mm边缘退让限制，仅退让1mm释放机械顶紧 */
 #define BOUND_RETREAT_FEED 15.0f /* mm/s，短回退需另外计入加减速等待 */
 #define RETREAT_STABLE_MS  60u /* 到位后确认停稳 */
 
@@ -127,15 +131,38 @@ static uint8_t  s_retreat_active = 0u;
 static struct
 {
   CoreXY_MoveState_t state;
-  uint8_t launch, motor_test, stable, cur_n[2], line_mode;
+  uint8_t launch, motor_test, stable, cur_n[2], line_mode, jog_mode, post_stop, path_mode, path_pen;
   float x, y, feed;
   uint32_t t0, deadline, ramp_ms, base[2], seen[2], cur_seen[2];
-  uint32_t ack_base[2], reply_base[2], stable_t0, window_t0;
+  uint32_t ack_base[2], reply_base[2], stable_t0, window_t0, pair_tick;
   int32_t start[2], target[2], delta[2], stable_pos[2], window_pos[2];
+  int32_t path_previous[2];
+  float path_travelled;
 } s_run;
 static LinePlan_t s_line_plan;
 static uint32_t s_line_last_send;
 static uint8_t s_line_mask;
+static PathPlan_t s_path_plan;
+static const uint16_t (*s_path_xy)[2];
+static uint16_t s_path_count;
+static float s_path_acceleration;
+
+#define JOG_INPUT_TIMEOUT_MS  250u /* 屏端50/80ms重复发帧，丢包后停止 */
+#define JOG_ACCEL_MMPS2       150.0f /* mm/s²，XY各轴 */
+#define JOG_EDGE_REACTION_S   0.04f /* 给反馈采样与下一次更新留出制动余量 */
+#define JOG_TRACK_TOL_MM      2.0f
+#define JOG_TRACK_SAMPLE_S    0.025f /* 运动时编码器轮询周期及调度余量 */
+#define JOG_EDGE_MM           0.05f
+#define JOG_EDGE_SLOP_MM      0.01f /* 避免量化后在制动终点反复起动 */
+
+static struct
+{
+  float request[2], velocity[2], reference[2];
+  int32_t sent[2];
+  uint16_t rpm[2];
+  uint32_t input_tick, update_tick;
+  uint8_t settling, input_expired;
+} s_jog;
 
 static void run_poll(void);
 
@@ -260,7 +287,7 @@ static void bound_trigger(uint8_t reason)
   BT_Puts(" TH="); BT_PutInt((int32_t)BOUND_CUR_MA);
   BT_Puts(" elapsed="); BT_PutInt((int32_t)s_bound_ms);
   BT_Puts("ms");
-  BT_Puts(" -> reverse retreat 5mm"); BT_NewLine();
+  BT_Puts(" -> reverse retreat 1mm"); BT_NewLine();
 
   correct_model_after_trip();
 
@@ -309,12 +336,21 @@ static void bound_abort(uint8_t reason)
   BT_Puts(" (226=E2, disabled/clogged)"); BT_NewLine();
 }
 
+/* 自检只在协作检查点解析串口，命令层禁止自检嵌套和其他运动命令。 */
+static uint8_t cal_service(void)
+{
+  if (s_cal_state != COREXY_CAL_RUNNING) return 1u;
+  BT_Poll();
+  return s_cal_cancelled ? 0u : 1u;
+}
+
 /* s_drv_en=0时清双轴堵转，每轴Enable后立即Stop，尽量缩短旧目标恢复窗口。
  * Enable/Stop紧邻入队，不等待Enable ACK；双轴各收到新0xFE/0x02后置s_drv_en=1。
  * 150ms超时由调用方停止卸力；0xFD必须在使能后发送，否则可能被E2拒绝。 */
 static uint8_t drive_prepare_motion(void)
 {
   uint32_t sa, sb, t0;
+  if (!cal_service()) return 0u;
   if (s_drv_en != 0u) return 1u;
   Emm_V5_Reset_Clog_Pro(EMM_ADDR_A); HAL_Delay(5);
   Emm_V5_Reset_Clog_Pro(EMM_ADDR_B); HAL_Delay(5);
@@ -328,9 +364,11 @@ static uint8_t drive_prepare_motion(void)
   t0 = HAL_GetTick();
   while ((s_stop_ack[0] == sa) || (s_stop_ack[1] == sb))
   {
+    if (!cal_service()) return 0u;
     if ((HAL_GetTick() - t0) >= 150u) return 0u;
     HAL_Delay(1);
   }
+  if (!cal_service()) return 0u;
   s_drv_en = 1u;
   BT_Tag("DRIVE READY: enabled, old target stopped; load new motion");
   return 1u;
@@ -344,6 +382,7 @@ static uint8_t retreat_read_start(int32_t pos[2], uint32_t count[2])
   base[0] = s_pos_count[0]; base[1] = s_pos_count[1];
   for (;;)
   {
+    if (!cal_service()) return 0u;
     Emm_V5_Read_Sys_Params(EMM_ADDR_A, S_CPOS); HAL_Delay(3u);
     Emm_V5_Read_Sys_Params(EMM_ADDR_B, S_CPOS); HAL_Delay(3u);
     lock = __get_PRIMASK(); __disable_irq();
@@ -524,7 +563,7 @@ static uint8_t bound_wait_retreat(void)
   uint32_t t0 = HAL_GetTick(), lock, now, pc[2], pt[2], base[2], seen[2];
   uint32_t stable_t0 = 0u, ramp_ms, deadline;
   int32_t pos[2], previous[2], delta[2], start[2], target[2], stable_pos[2];
-  int32_t tol = (int32_t)ENC_COUNTS_PER_MM;
+  int32_t tol = (int32_t)(ENC_COUNTS_PER_MM * 0.5f);
   int32_t quiet = (int32_t)(ENC_COUNTS_PER_MM * 0.1f);
   uint8_t stable = 0u, fresh = 0u, i;
 
@@ -629,6 +668,7 @@ uint8_t corexy_probe_to_boundary(int8_t dir_x, int8_t dir_y, float max_mm, float
   while (((s_pos_count[0] - ca) < 2u) || ((s_pos_count[1] - cb) < 2u))
   {
     corexy_poll_status();
+    if (s_cal_cancelled && s_cal_state == COREXY_CAL_RUNNING) return 0u;
     if ((HAL_GetTick() - t0) >= 600u)
     {
       BT_Puts("CAL PREFLIGHT POS_N_A="); BT_PutInt((int32_t)(s_pos_count[0] - ca));
@@ -893,6 +933,7 @@ void corexy_move_to(float x, float y, float feed)
       ack_t0 = HAL_GetTick();
       while ((s_pos_ack[0] == ack_a) || (s_pos_ack[1] == ack_b))
       {
+        if (!cal_service()) return;
         if (((s_pos_reply[0] != reply_a) && (s_pos_status[0] != 0x02u)) ||
             ((s_pos_reply[1] != reply_b) && (s_pos_status[1] != 0x02u)))
         {
@@ -908,6 +949,7 @@ void corexy_move_to(float x, float y, float feed)
       }
     }
 
+    if (!cal_service()) return;
     Emm_V5_Synchronous_motion(EMM_ADDR_BROADCAST);
   }
 
@@ -1001,6 +1043,17 @@ void corexy_get_pos(float *x, float *y)
 
 CoreXY_MoveState_t corexy_get_move_state(void) { return s_run.state; }
 
+static void enc_to_xy(int32_t a, int32_t b, float *x, float *y)
+{
+#if COREXY_SWAP_XY
+  *x = COREXY_X_SIGN * ((float)a - (float)b) * 0.5f / ENC_COUNTS_PER_MM;
+  *y = COREXY_Y_SIGN * ((float)a + (float)b) * 0.5f / ENC_COUNTS_PER_MM;
+#else
+  *x = COREXY_X_SIGN * ((float)a + (float)b) * 0.5f / ENC_COUNTS_PER_MM;
+  *y = COREXY_Y_SIGN * ((float)a - (float)b) * 0.5f / ENC_COUNTS_PER_MM;
+#endif
+}
+
 /* 同一快照转换双编码器的实际XY，避免把已下发的目标当成实时位置。 */
 void corexy_get_actual_pos(float *x, float *y)
 {
@@ -1009,13 +1062,7 @@ void corexy_get_actual_pos(float *x, float *y)
   __disable_irq();
   a = s_corexy.a_read; b = s_corexy.b_read;
   __set_PRIMASK(lock);
-#if COREXY_SWAP_XY
-  *x = COREXY_X_SIGN * ((float)a - (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-  *y = COREXY_Y_SIGN * ((float)a + (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-#else
-  *x = COREXY_X_SIGN * ((float)a + (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-  *y = COREXY_Y_SIGN * ((float)a - (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-#endif
+  enc_to_xy(a, b, x, y);
 }
 
 /* 双轴位置与年龄在同一临界区取样；未收到过位置包也视为无效。 */
@@ -1033,20 +1080,29 @@ uint8_t corexy_get_actual_pos_fresh(float *x, float *y, uint32_t max_age_ms)
   a = s_corexy.a_read; b = s_corexy.b_read;
   __set_PRIMASK(lock);
   if (!fresh) return 0u;
-#if COREXY_SWAP_XY
-  *x = COREXY_X_SIGN * ((float)a - (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-  *y = COREXY_Y_SIGN * ((float)a + (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-#else
-  *x = COREXY_X_SIGN * ((float)a + (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-  *y = COREXY_Y_SIGN * ((float)a - (float)b) * 0.5f / ENC_COUNTS_PER_MM;
-#endif
+  enc_to_xy(a, b, x, y);
   return 1u;
 }
 
 /* 普通定位故障锁存：没有自动回退/续跑，KEY1重新自检才建立可信坐标。 */
+static uint32_t position_pair_skew(uint32_t a, uint32_t b)
+{
+  uint32_t distance=a-b;
+  return distance<=0x7fffffffu ? distance : b-a;
+}
+
 void corexy_fault_stop(uint8_t reason)
 {
   CoreXY_MoveState_t failed_state = s_run.state;
+  int32_t actual[2];
+  uint32_t pt[2], lock, now;
+  uint8_t fd[2];
+  /* Freeze evidence before Stop/Disable delays allow more CAN feedback in. */
+  lock=__get_PRIMASK(); __disable_irq();
+  actual[0]=s_corexy.a_read; actual[1]=s_corexy.b_read;
+  pt[0]=s_pos_tick[0]; pt[1]=s_pos_tick[1];
+  fd[0]=s_pos_status[0]; fd[1]=s_pos_status[1];
+  __set_PRIMASK(lock); now=HAL_GetTick();
   s_run.state = COREXY_MOVE_FAULT;
   s_run.launch = 0u;
   s_motion_fault = 1u;
@@ -1058,16 +1114,19 @@ void corexy_fault_stop(uint8_t reason)
   BT_Puts("POS FAULT BR="); BT_PutInt(reason);
   BT_Puts(" ST="); BT_PutInt(failed_state);
   BT_Puts(" -> stopped, calibration required"); BT_NewLine();
-  BT_Puts("POS CHECK ERR_A="); BT_PutInt(s_corexy.a_read - s_run.target[0]);
-  BT_Puts(" ERR_B="); BT_PutInt(s_corexy.b_read - s_run.target[1]);
-  BT_Puts(" PA="); BT_PutInt((int32_t)corexy_get_a_pos_age_ms());
-  BT_Puts(" PB="); BT_PutInt((int32_t)corexy_get_b_pos_age_ms());
-  BT_Puts(" FD_A="); BT_PutInt(s_pos_status[0]);
-  BT_Puts(" FD_B="); BT_PutInt(s_pos_status[1]); BT_NewLine();
+  BT_Puts("POS CHECK ERR_A="); BT_PutInt(actual[0] - s_run.target[0]);
+  BT_Puts(" ERR_B="); BT_PutInt(actual[1] - s_run.target[1]);
+  BT_Puts(" PA="); BT_PutInt((int32_t)(now-pt[0]));
+  BT_Puts(" PB="); BT_PutInt((int32_t)(now-pt[1]));
+  BT_Puts(" FD_A="); BT_PutInt(fd[0]);
+  BT_Puts(" FD_B="); BT_PutInt(fd[1]); BT_NewLine();
   if(s_run.line_mode && failed_state==COREXY_MOVE_MOVING) {
-    int32_t actual[2];actual[0]=s_corexy.a_read;actual[1]=s_corexy.b_read;
-    BT_Puts("POS LINE CHECK CROSS=");BT_PutMm(LinePlan_PathError(&s_line_plan,actual));
-    BT_Puts("mm T=");BT_PutInt((int32_t)(HAL_GetTick()-s_run.t0));BT_Puts("ms");BT_NewLine();
+    BT_Puts("POS LINE CHECK CROSS=");BT_PutMm(s_run.path_mode?
+      PathPlan_Error(&s_path_plan,now-s_run.t0,actual):LinePlan_PathError(&s_line_plan,actual));
+    BT_Puts("mm T=");BT_PutInt((int32_t)(now-s_run.t0));BT_Puts("ms");
+    BT_Puts(" SKEW=");BT_PutInt((int32_t)position_pair_skew(pt[0],pt[1]));
+    BT_Puts(" POST_STOP=");BT_PutInt(s_run.post_stop);
+    BT_Puts(" STABLE=");BT_PutInt(s_run.stable);BT_NewLine();
   }
 }
 
@@ -1076,11 +1135,11 @@ static uint8_t run_request(float x, float y, float feed, uint8_t motor_test)
   uint8_t i;
   if (!s_enabled || s_motion_fault || corexy_move_busy() ||
       s_cal_state == COREXY_CAL_RUNNING || s_cal_state == COREXY_CAL_FAILED ||
-      !(feed > 0.0f && feed <= 100.0f)) return 0u;
+      !(feed > 0.0f && feed <= 150.0f)) return 0u;
   s_run.x = x; s_run.y = y; s_run.feed = feed;
   s_run.motor_test = motor_test;
-  s_run.line_mode = 0u;
-  s_run.launch = s_run.stable = 0u;
+  s_run.line_mode = s_run.jog_mode = s_run.path_mode = 0u;
+  s_run.launch = s_run.stable = s_run.post_stop = 0u;
   s_run.t0 = HAL_GetTick();
   s_run.target[0] = cmd_to_enc(s_corexy.a_pulse);
   s_run.target[1] = cmd_to_enc(s_corexy.b_pulse);
@@ -1108,6 +1167,45 @@ uint8_t corexy_request_line_move(float x,float y,float feed)
   if(!run_request(x,y,feed,0u))return 0u;
   s_run.line_mode=1u;
   return 1u;
+}
+
+uint8_t corexy_request_path_move(const uint16_t xy[][2],uint16_t count,
+                                  float feed,float acceleration,uint8_t end_pen)
+{
+  uint16_t i;
+  if(!xy || !count || count>PATH_PLAN_MAX || s_cal_state!=COREXY_CAL_DONE ||
+      !(acceleration>=100.0f && acceleration<=4000.0f && feed>=5.0f && feed<=150.0f))return 0u;
+  for(i=0u;i<count;++i)
+    if((float)xy[i][0]*0.01f>s_x_max || (float)xy[i][1]*0.01f>s_y_max)return 0u;
+  if(!run_request((float)xy[count-1u][0]*0.01f,(float)xy[count-1u][1]*0.01f,feed,0u))return 0u;
+  s_path_xy=xy;s_path_count=count;s_path_acceleration=acceleration;
+  s_run.path_pen=end_pen;
+  s_run.line_mode=s_run.path_mode=1u;return 1u;
+}
+
+void corexy_set_jog_velocity(float vx, float vy)
+{
+  float x, y;
+  if (!(vx * vx + vy * vy <= (COREXY_JOG_MAX_FEED + 0.001f) *
+                            (COREXY_JOG_MAX_FEED + 0.001f))) return;
+  if (!corexy_move_busy())
+  {
+    corexy_get_pos(&x, &y);
+    if ((vx < 0.0f && x <= JOG_EDGE_MM + JOG_EDGE_SLOP_MM) ||
+        (vx > 0.0f && x >= s_x_max - JOG_EDGE_MM - JOG_EDGE_SLOP_MM))
+      vx = 0.0f;
+    if ((vy < 0.0f && y <= JOG_EDGE_MM + JOG_EDGE_SLOP_MM) ||
+        (vy > 0.0f && y >= s_y_max - JOG_EDGE_MM - JOG_EDGE_SLOP_MM))
+      vy = 0.0f;
+    if ((vx == 0.0f && vy == 0.0f) || !corexy_is_calibrated() ||
+        !run_request(s_corexy.x, s_corexy.y, COREXY_JOG_MAX_FEED, 0u)) return;
+    s_run.jog_mode = 1u;
+  }
+  if (!s_run.jog_mode) return;
+  s_jog.request[0] = vx;
+  s_jog.request[1] = vy;
+  s_jog.input_tick = HAL_GetTick();
+  s_jog.input_expired = 0u;
 }
 
 /* A/B诊断保留单电机操作，但纳入相同反馈验收，并作废原来的XY标定。 */
@@ -1144,6 +1242,7 @@ static uint8_t run_finish(void)
   t0 = HAL_GetTick();
   while (s_stop_ack[0] == sa || s_stop_ack[1] == sb)
   {
+    if(s_run.path_mode) { BT_Poll();if(!corexy_move_busy())return 0u; }
     if (HAL_GetTick() - t0 >= 150u)
     {
       corexy_fault_stop(BOUND_DRIVE_NOT_READY);
@@ -1155,19 +1254,36 @@ static uint8_t run_finish(void)
   return 1u;
 }
 
+/* For line moves, an ACK only confirms the stop command. Require new encoder
+ * samples and a second stable window before reporting the final position. */
+static uint8_t line_begin_stop_check(void)
+{
+  if (!run_finish()) return 0u;
+  s_run.state = COREXY_MOVE_MOVING;
+  s_run.post_stop = 1u;
+  s_run.stable = 0u;
+  s_run.base[0] = s_run.seen[0] = s_pos_count[0];
+  s_run.base[1] = s_run.seen[1] = s_pos_count[1];
+  s_run.pair_tick=HAL_GetTick();
+  if(s_run.path_mode && s_run.path_pen) {
+    if(Servo_MoveToLimit(s_run.path_pen==2u)!=HAL_OK) { corexy_fault_stop(8u);return 0u; }
+    BT_Puts(s_run.path_pen==1u?"PATH PEN=UP WAIT=":"PATH PEN=DOWN WAIT=");
+    BT_PutInt((int32_t)Servo_GetWritingWaitMs());BT_NewLine();BT_ReportServo();
+  }
+  return 1u;
+}
+
 /* 挂起有限的绝对位置目标→确认各运动轴新FD ACK→广播同步。
  * 加减速由共同时间曲线规划，驱动档255快速跟随各次RPM更新；自检仍用ACC50。
  * 静止轴不发FD，避免45度单电机运动被另一轴的无关ACK阻塞。 */
-static uint8_t line_send(const int32_t pos[2],uint32_t now)
+static uint8_t run_send_targets(const int32_t target[2], const uint16_t rpm[2],
+                                uint8_t mask)
 {
-  int32_t target[2];
-  uint16_t rpm[2];
   uint32_t ack[2],reply[2],t0;
   uint8_t i;
-  LinePlan_Sample(&s_line_plan,now-s_run.t0,pos,target,rpm);
   for(i=0u;i<2u;++i){ack[i]=s_pos_ack[i];reply[i]=s_pos_reply[i];}
   for(i=0u;i<2u;++i) {
-    if(!(s_line_mask&(1u<<i)))continue;
+    if(!(mask&(1u<<i)))continue;
     Emm_V5_Pos_Control(i==0u ? EMM_ADDR_A : EMM_ADDR_B,target[i]<0 ? 1u : 0u,
                        rpm[i],255u,(uint32_t)abs_i32(target[i]),1u,1u);
     HAL_Delay(2u);
@@ -1175,8 +1291,12 @@ static uint8_t line_send(const int32_t pos[2],uint32_t now)
   t0=HAL_GetTick();
   for(;;) {
     uint8_t waiting=0u;
+    if(s_run.path_mode) {
+      BT_Poll();
+      if(!corexy_move_busy())return 0u; /* S preempts an in-flight ACK wait. */
+    }
     for(i=0u;i<2u;++i) {
-      if(!(s_line_mask&(1u<<i)))continue;
+      if(!(mask&(1u<<i)))continue;
       if(s_pos_reply[i]!=reply[i] && s_pos_status[i]!=0x02u) {
         corexy_fault_stop(BOUND_NO_MOTION_ACK);return 0u;
       }
@@ -1186,45 +1306,224 @@ static uint8_t line_send(const int32_t pos[2],uint32_t now)
     if(HAL_GetTick()-t0>=150u){corexy_fault_stop(BOUND_NO_MOTION_ACK);return 0u;}
     HAL_Delay(1u);
   }
-  if(s_line_mask)Emm_V5_Synchronous_motion(EMM_ADDR_BROADCAST);
+  if(mask)Emm_V5_Synchronous_motion(EMM_ADDR_BROADCAST);
+  return 1u;
+}
+
+static uint8_t line_send(const int32_t pos[2],uint32_t now)
+{
+  int32_t target[2];
+  uint16_t rpm[2];
+  if(s_run.path_mode)PathPlan_Sample(&s_path_plan,now-s_run.t0,pos,target,rpm);
+  else LinePlan_Sample(&s_line_plan,now-s_run.t0,pos,target,rpm);
+  if (!run_send_targets(target, rpm, s_line_mask)) return 0u;
   s_line_last_send=now;
   return 1u;
+}
+
+static void run_xy_to_pulse(float x, float y, int32_t target[2])
+{
+  float a,b;
+  a=(x*COREXY_X_SIGN+y*COREXY_Y_SIGN)*PULSE_PER_MM;
+#if COREXY_SWAP_XY
+  b=(y*COREXY_Y_SIGN-x*COREXY_X_SIGN)*PULSE_PER_MM;
+#else
+  b=(x*COREXY_X_SIGN-y*COREXY_Y_SIGN)*PULSE_PER_MM;
+#endif
+  target[0]=(int32_t)(a>=0.0f ? a+0.5f : a-0.5f);
+  target[1]=(int32_t)(b>=0.0f ? b+0.5f : b-0.5f);
 }
 
 static uint8_t line_start(const int32_t pos[2])
 {
   int32_t target[2];
-  float a,b;
   uint8_t i;
-  a=(s_run.x*COREXY_X_SIGN+s_run.y*COREXY_Y_SIGN)*PULSE_PER_MM;
-#if COREXY_SWAP_XY
-  b=(s_run.y*COREXY_Y_SIGN-s_run.x*COREXY_X_SIGN)*PULSE_PER_MM;
-#else
-  b=(s_run.x*COREXY_X_SIGN-s_run.y*COREXY_Y_SIGN)*PULSE_PER_MM;
-#endif
-  target[0]=(int32_t)(a>=0.0f ? a+0.5f : a-0.5f);
-  target[1]=(int32_t)(b>=0.0f ? b+0.5f : b-0.5f);
-  LinePlan_Init(&s_line_plan,pos,target,s_run.feed);
+  run_xy_to_pulse(s_run.x, s_run.y, target);
+  if(s_run.path_mode) {
+    if(!PathPlan_Init(&s_path_plan,pos,s_path_xy,s_path_count,s_run.feed,s_path_acceleration)) {
+      corexy_fault_stop(8u);BT_Tag("PATH REJECT: empty stroke or duration over 30s");return 0u;
+    }
+  } else LinePlan_Init(&s_line_plan,pos,target,s_run.feed);
   s_line_mask=0u;
   for(i=0u;i<2u;++i) {
     s_run.target[i]=cmd_to_enc(target[i]);
     s_run.delta[i]=s_run.target[i]-pos[i];
     if(abs_i32(s_run.delta[i])>=2)s_line_mask|=1u<<i;
   }
+  if(s_run.path_mode)s_line_mask=3u; /* A static/reversing motor can move later. */
+  s_run.path_travelled=0.0f;
+  s_run.path_previous[0]=pos[0];s_run.path_previous[1]=pos[1];
   CAN_Unwedge();HAL_Delay(3u);
   if(!drive_prepare_motion()){corexy_fault_stop(BOUND_DRIVE_NOT_READY);return 0u;}
-  s_run.t0=s_run.window_t0=HAL_GetTick();
-  s_run.ramp_ms=(uint32_t)(s_line_plan.ramp*1000.0f);
-  s_move_ms=LinePlan_DurationMs(&s_line_plan);
+  s_run.t0=s_run.window_t0=s_run.pair_tick=HAL_GetTick();
+  s_run.ramp_ms=(uint32_t)((s_run.path_mode?s_run.feed/s_path_acceleration:s_line_plan.ramp)*1000.0f);
+  s_move_ms=s_run.path_mode?PathPlan_DurationMs(&s_path_plan):LinePlan_DurationMs(&s_line_plan);
   s_run.deadline=s_move_ms+2000u;
   if(!line_send(pos,s_run.t0))return 0u;
   s_corexy.a_pulse=target[0];s_corexy.b_pulse=target[1];
   corexy_get_pos(&s_corexy.x,&s_corexy.y);
   s_bound.armed=0u;
   s_run.state=COREXY_MOVE_MOVING;
-  BT_Puts("POS LINE L=");BT_PutMm(s_line_plan.length);BT_Puts("mm T=");
+  if(s_run.path_mode) { BT_Puts("POS PATH N=");BT_PutInt(s_path_count);BT_Puts(" T="); }
+  else { BT_Puts("POS LINE L=");BT_PutMm(s_line_plan.length);BT_Puts("mm T="); }
   BT_PutInt((int32_t)s_move_ms);BT_Puts("ms MASK=");BT_PutInt(s_line_mask);BT_NewLine();
   return 1u;
+}
+
+static float jog_clamp(float value, float lo, float hi)
+{
+  if (value < lo) return lo;
+  return value > hi ? hi : value;
+}
+
+static void jog_start(const int32_t pos[2])
+{
+  uint8_t i;
+  if (!drive_prepare_motion())
+  { corexy_fault_stop(BOUND_DRIVE_NOT_READY); return; }
+  enc_to_xy(pos[0], pos[1], &s_jog.reference[0], &s_jog.reference[1]);
+  s_jog.reference[0] = jog_clamp(s_jog.reference[0], 0.0f, s_x_max);
+  s_jog.reference[1] = jog_clamp(s_jog.reference[1], 0.0f, s_y_max);
+  for (i = 0u; i < 2u; ++i)
+  {
+    s_jog.velocity[i] = 0.0f;
+    s_jog.rpm[i] = 0u;
+  }
+  s_jog.sent[0] = s_corexy.a_pulse; s_jog.sent[1] = s_corexy.b_pulse;
+  s_jog.settling = 0u;
+  s_jog.update_tick = s_run.t0 = HAL_GetTick();
+  s_move_ms = 0u;
+  s_bound.armed = 0u;
+  s_run.state = COREXY_MOVE_MOVING;
+  BT_Tag("JOG START");
+}
+
+/* 速度积分产生连续XY参考点。前视按同一加速度预测，低速时也留足一包更新。 */
+static uint8_t jog_send(const int32_t pos[2], uint32_t now)
+{
+  const float lookahead = (float)LINE_PLAN_LOOKAHEAD_MS * 0.001f;
+  float dt, dv, xy[2], ahead[2], max_pos[2], belt_speed[2];
+  int32_t target[2], reference_pulse[2];
+  uint16_t rpm[2];
+  uint8_t i, mask = 0u;
+  uint8_t expired = (uint8_t)(now - s_jog.input_tick >= JOG_INPUT_TIMEOUT_MS);
+
+  if (expired && !s_jog.input_expired && (s_jog.request[0] != 0.0f || s_jog.request[1] != 0.0f))
+  {
+    s_jog.input_expired = 1u;
+    BT_Tag("JOG INPUT TIMEOUT");
+  }
+  dt = jog_clamp((float)(now - s_jog.update_tick) * 0.001f, 0.0f, 0.04f);
+  dv = JOG_ACCEL_MMPS2 * dt;
+  max_pos[0] = s_x_max; max_pos[1] = s_y_max;
+  enc_to_xy(pos[0], pos[1], &xy[0], &xy[1]);
+  for (i = 0u; i < 2u; ++i)
+  {
+    float old = s_jog.velocity[i];
+    float requested = expired ? 0.0f : s_jog.request[i];
+    /* 按实际与规划坐标中更靠近边界的一侧计算减速距离。 */
+    float toward = requested < 0.0f ?
+        jog_clamp(xy[i], 0.0f, s_jog.reference[i]) :
+        max_pos[i] - jog_clamp(xy[i], s_jog.reference[i], max_pos[i]);
+    float brake_margin = JOG_ACCEL_MMPS2 * JOG_EDGE_REACTION_S;
+    float limit = sqrtf(brake_margin * brake_margin + 2.0f * JOG_ACCEL_MMPS2 *
+                        jog_clamp(toward - JOG_EDGE_MM, 0.0f, max_pos[i])) - brake_margin;
+    float goal = jog_clamp(requested, -limit, limit);
+    float velocity, preview_ramp, preview_dv, preview_velocity;
+    if (toward <= JOG_EDGE_MM + JOG_EDGE_SLOP_MM) goal = 0.0f;
+    velocity = jog_clamp(goal, old - dv, old + dv);
+    s_jog.reference[i] = jog_clamp(s_jog.reference[i] + 0.5f * (old + velocity) * dt,
+                                   0.0f, max_pos[i]);
+    if ((s_jog.reference[i] <= 0.0f && velocity < 0.0f) ||
+        (s_jog.reference[i] >= max_pos[i] && velocity > 0.0f)) velocity = 0.0f;
+    s_jog.velocity[i] = velocity;
+    preview_ramp = jog_clamp(fabsf(goal - velocity) / JOG_ACCEL_MMPS2, 0.0f, lookahead);
+    preview_dv = JOG_ACCEL_MMPS2 * preview_ramp;
+    preview_velocity = jog_clamp(goal, velocity - preview_dv, velocity + preview_dv);
+    ahead[i] = jog_clamp(s_jog.reference[i] + 0.5f * (velocity + preview_velocity) * preview_ramp +
+                         preview_velocity * (lookahead - preview_ramp), 0.0f, max_pos[i]);
+  }
+
+  run_xy_to_pulse(ahead[0], ahead[1], target);
+  run_xy_to_pulse(s_jog.reference[0], s_jog.reference[1], reference_pulse);
+  belt_speed[0] = COREXY_X_SIGN * s_jog.velocity[0] + COREXY_Y_SIGN * s_jog.velocity[1];
+#if COREXY_SWAP_XY
+  belt_speed[1] = COREXY_Y_SIGN * s_jog.velocity[1] - COREXY_X_SIGN * s_jog.velocity[0];
+#else
+  belt_speed[1] = COREXY_X_SIGN * s_jog.velocity[0] - COREXY_Y_SIGN * s_jog.velocity[1];
+#endif
+  for (i = 0u; i < 2u; ++i)
+  {
+    float error_mm = (float)reference_pulse[i] / PULSE_PER_MM -
+                     (float)pos[i] / ENC_COUNTS_PER_MM;
+    float desired = (belt_speed[i] + error_mm / 0.1f) * (60.0f / PULLEY_CIRC_MM);
+    float cap = fabsf(belt_speed[i]) * (60.0f / PULLEY_CIRC_MM) + 5.0f;
+    rpm[i] = (uint16_t)(jog_clamp(fabsf(desired), 1.0f, cap) + 0.5f);
+    if (target[i] != s_jog.sent[i] ||
+        (rpm[i] != s_jog.rpm[i] && abs_i32(cmd_to_enc(target[i]) - pos[i]) >= 2))
+      mask |= (uint8_t)(1u << i);
+  }
+  if (!run_send_targets(target, rpm, mask)) return 0u;
+  for (i = 0u; i < 2u; ++i)
+  {
+    s_jog.sent[i] = target[i];
+    if (mask & (1u << i)) s_jog.rpm[i] = rpm[i];
+    s_run.target[i] = cmd_to_enc(target[i]);
+  }
+  s_corexy.a_pulse = target[0]; s_corexy.b_pulse = target[1];
+  corexy_get_pos(&s_corexy.x, &s_corexy.y);
+  s_jog.update_tick = now;
+  return 1u;
+}
+
+static void jog_poll(const int32_t pos[2], uint8_t pair_new, uint32_t now)
+{
+  float xy[2], error[2], allowance[2];
+  int32_t quiet = (int32_t)(0.05f * ENC_COUNTS_PER_MM);
+  int32_t tolerance = (int32_t)(0.1f * ENC_COUNTS_PER_MM);
+  enc_to_xy(pos[0], pos[1], &xy[0], &xy[1]);
+  /* 参考点和最新编码器包有时间差。给滞后方向留出采样位移，超前仍用原容差。 */
+  error[0] = s_jog.reference[0] - xy[0];
+  error[1] = s_jog.reference[1] - xy[1];
+  allowance[0] = error[0] * s_jog.velocity[0] > 0.0f ?
+                 fabsf(s_jog.velocity[0]) * JOG_TRACK_SAMPLE_S : 0.0f;
+  allowance[1] = error[1] * s_jog.velocity[1] > 0.0f ?
+                 fabsf(s_jog.velocity[1]) * JOG_TRACK_SAMPLE_S : 0.0f;
+  if (xy[0] < -COREXY_POSITION_TOL_MM || xy[0] > s_x_max + COREXY_POSITION_TOL_MM ||
+      xy[1] < -COREXY_POSITION_TOL_MM || xy[1] > s_y_max + COREXY_POSITION_TOL_MM ||
+      fabsf(error[0]) > JOG_TRACK_TOL_MM + allowance[0] ||
+      fabsf(error[1]) > JOG_TRACK_TOL_MM + allowance[1])
+  { corexy_fault_stop(BOUND_NOT_STRAIGHT); return; }
+
+  if (now - s_jog.update_tick >= LINE_PLAN_UPDATE_MS && !jog_send(pos, now)) return;
+  if (s_jog.velocity[0] != 0.0f || s_jog.velocity[1] != 0.0f)
+  {
+    s_jog.settling = s_run.stable = 0u;
+    return;
+  }
+  if (!s_jog.settling)
+  {
+    s_jog.settling = 1u;
+    s_run.deadline = now;
+  }
+  if (now - s_run.deadline >= 1000u)
+  { corexy_fault_stop(BOUND_BY_STALL); return; }
+  if (!pair_new) return;
+  if (abs_i32(pos[0] - s_run.target[0]) > tolerance ||
+      abs_i32(pos[1] - s_run.target[1]) > tolerance)
+  {
+    s_run.stable = 0u;
+    return;
+  }
+  if (!s_run.stable || abs_i32(pos[0] - s_run.stable_pos[0]) > quiet ||
+      abs_i32(pos[1] - s_run.stable_pos[1]) > quiet)
+  {
+    s_run.stable = 1u;
+    s_run.stable_t0 = now;
+    s_run.stable_pos[0] = pos[0]; s_run.stable_pos[1] = pos[1];
+  }
+  else if (now - s_run.stable_t0 >= COREXY_SETTLE_MS && run_finish())
+    BT_Tag("JOG STOP");
 }
 
 /* 双轴各取两个新起点包；运行全程检查反馈、方向、同步、电流和到位。
@@ -1234,9 +1533,13 @@ static void run_poll(void)
   uint32_t now = HAL_GetTick(), lock, pc[2], pt[2], cc[2], ct[2];
   int32_t pos[2], error[2], travelled[2];
   int32_t tol = (int32_t)(COREXY_POSITION_TOL_MM * ENC_COUNTS_PER_MM);
+  /* LinePlan enables axes at >=2 encoder counts. Arrival tolerance is not
+   * a zero-motion threshold: a 0.37 mm axis is still commanded to move. */
+  int32_t direction_tol = s_run.line_mode ? 1 : tol;
   int32_t quiet = (int32_t)(0.05f * ENC_COUNTS_PER_MM);
   uint16_t cur[2];
   uint8_t i, pair_new;
+  uint16_t current_limit = corexy_get_current_limit();
 
   if (!corexy_move_busy() || s_run.launch) return;
   if (!s_run.motor_test && s_cal_state != COREXY_CAL_DONE)
@@ -1252,7 +1555,12 @@ static void run_poll(void)
 
   if (s_run.state == COREXY_MOVE_PREPARING)
   {
-    if (pc[0] - s_run.base[0] < 2u || pc[1] - s_run.base[1] < 2u ||
+    if (s_run.jog_mode && ((s_jog.request[0] == 0.0f && s_jog.request[1] == 0.0f) ||
+                          now - s_jog.input_tick >= JOG_INPUT_TIMEOUT_MS))
+    { s_run.state = COREXY_MOVE_DONE; return; }
+    if (((pc[0] - s_run.base[0] < 2u || pc[1] - s_run.base[1] < 2u) &&
+         !(s_run.path_mode && pc[0] && pc[1] && now-pt[0]<=50u && now-pt[1]<=50u &&
+           position_pair_skew(pt[0],pt[1])<=LINE_PLAN_FEEDBACK_SKEW_MS)) ||
         now - pt[0] > BOUND_SAMPLE_MS || now - pt[1] > BOUND_SAMPLE_MS)
     {
       if (now - s_run.t0 >= 600u) corexy_fault_stop(BOUND_BAD_FEEDBACK);
@@ -1268,6 +1576,7 @@ static void run_poll(void)
       s_run.cur_seen[i] = cc[i]; s_run.cur_n[i] = 0u;
       s_run.ack_base[i] = s_pos_ack[i]; s_run.reply_base[i] = s_pos_reply[i];
     }
+    if (s_run.jog_mode) { jog_start(pos); return; }
     if(s_run.line_mode){(void)line_start(pos);return;}
     s_run.launch = 1u;
     s_move_ms = 0u;
@@ -1291,38 +1600,130 @@ static void run_poll(void)
     { corexy_fault_stop(BOUND_BAD_FEEDBACK); return; }
     error[i] = abs_i32(pos[i] - s_run.target[i]);
     travelled[i] = pos[i] - s_run.start[i];
-    if (now - s_run.t0 >= BOUND_GRACE_MS)
+    if (s_run.jog_mode && now - s_run.t0 >= BOUND_SAMPLE_MS &&
+        (cc[i] == 0u || now - ct[i] > BOUND_SAMPLE_MS))
+    { corexy_fault_stop(BOUND_BAD_FEEDBACK); return; }
+    if (s_run.jog_mode || now - s_run.t0 >= BOUND_GRACE_MS)
     {
       if (now - ct[i] > BOUND_SAMPLE_MS) s_run.cur_n[i] = 0u;
       else if (cc[i] != s_run.cur_seen[i])
       {
         s_run.cur_seen[i] = cc[i];
-        if (cur[i] > BOUND_CUR_MA)
+        if (cur[i] > current_limit)
         {
           if (++s_run.cur_n[i] >= BOUND_CONFIRM_N)
-          { corexy_fault_stop(BOUND_BY_CURRENT); return; }
+          {
+            uint32_t elapsed = now - s_run.t0;
+            /* cur/ct 来自本轮原子快照。先停止卸力，再打印该快照，避免
+             * 停止后的近零电流或每500ms一次的状态行掩盖真实触发值。
+             * 使用普通运动自己的门限；自检的BOUND_CUR_MA不受此处设置影响。
+             */
+            corexy_fault_stop(BOUND_BY_CURRENT);
+            BT_Puts("POS CURRENT MOTOR="); BT_Puts(i == 0u ? "A" : "B");
+            BT_Puts(" CA="); BT_PutInt((int32_t)cur[0]);
+            BT_Puts(" CB="); BT_PutInt((int32_t)cur[1]);
+            BT_Puts(" TH="); BT_PutInt((int32_t)current_limit);
+            BT_Puts(" N="); BT_PutInt((int32_t)BOUND_CONFIRM_N);
+            BT_Puts(" AGE_A="); BT_PutInt((int32_t)(now - ct[0]));
+            BT_Puts(" AGE_B="); BT_PutInt((int32_t)(now - ct[1]));
+            BT_Puts(" T="); BT_PutInt((int32_t)elapsed); BT_Puts("ms");
+            BT_NewLine();
+            return;
+          }
         }
         else s_run.cur_n[i] = 0u;
       }
     }
-    if ((s_run.delta[i] > tol && travelled[i] < -(int32_t)ENC_COUNTS_PER_MM) ||
-        (s_run.delta[i] < -tol && travelled[i] > (int32_t)ENC_COUNTS_PER_MM) ||
-        (abs_i32(s_run.delta[i]) <= tol && abs_i32(travelled[i]) > (int32_t)ENC_COUNTS_PER_MM))
+    if (!s_run.jog_mode && !s_run.path_mode && ((s_run.delta[i] > direction_tol && travelled[i] < -(int32_t)ENC_COUNTS_PER_MM) ||
+        (s_run.delta[i] < -direction_tol && travelled[i] > (int32_t)ENC_COUNTS_PER_MM) ||
+        (abs_i32(s_run.delta[i]) <= direction_tol && abs_i32(travelled[i]) > (int32_t)ENC_COUNTS_PER_MM)))
     { corexy_fault_stop(BOUND_NOT_STRAIGHT); return; }
   }
-  if(s_run.line_mode && LinePlan_PathError(&s_line_plan,pos)>LINE_PLAN_PATH_TOL_MM)
-  { corexy_fault_stop(BOUND_NOT_STRAIGHT);return; }
+  pair_new = pc[0] != s_run.seen[0] && pc[1] != s_run.seen[1];
+  if(s_run.line_mode) {
+    if(position_pair_skew(pt[0],pt[1])>LINE_PLAN_FEEDBACK_SKEW_MS) pair_new=0u;
+    if(pair_new) s_run.pair_tick=now;
+    else if(now-s_run.pair_tick>=BOUND_SAMPLE_MS)
+    { corexy_fault_stop(BOUND_BAD_FEEDBACK); return; }
+  }
+  if (s_run.jog_mode)
+  {
+    if (pair_new) { s_run.seen[0] = pc[0]; s_run.seen[1] = pc[1]; }
+    jog_poll(pos, pair_new, now);
+    return;
+  }
+  if(s_run.line_mode && pair_new) {
+    if(s_run.path_mode && !s_run.post_stop && now-s_line_last_send>120u) {
+      corexy_fault_stop(BOUND_BAD_FEEDBACK);BT_Tag("PATH REJECT: trajectory update delayed over 120ms");return;
+    }
+    if(s_run.path_mode && !s_run.post_stop) {
+      float da=(float)(pos[0]-s_run.path_previous[0])/ENC_COUNTS_PER_MM;
+      float db=(float)(pos[1]-s_run.path_previous[1])/ENC_COUNTS_PER_MM;
+      s_run.path_travelled+=sqrtf((da*da+db*db)*0.5f);
+      s_run.path_previous[0]=pos[0];s_run.path_previous[1]=pos[1];
+    }
+    float cross=s_run.path_mode?PathPlan_Error(&s_path_plan,now-s_run.t0,pos):LinePlan_PathError(&s_line_plan,pos);
+    if(cross>LINE_PLAN_PATH_TOL_MM) {
+      corexy_fault_stop(BOUND_NOT_STRAIGHT);
+      BT_Puts("POS PATH TRIGGER CROSS="); BT_PutMm(cross);
+      BT_Puts("mm SKEW="); BT_PutInt((int32_t)position_pair_skew(pt[0],pt[1]));
+      BT_Puts(" PA="); BT_PutInt((int32_t)(now-pt[0]));
+      BT_Puts(" PB="); BT_PutInt((int32_t)(now-pt[1])); BT_NewLine();
+      return;
+    }
+  }
   if (!s_run.line_mode && !s_run.motor_test && now - s_run.t0 > s_run.ramp_ms + 300u &&
       abs_i32(abs_i32(travelled[0]) - abs_i32(travelled[1])) > (int32_t)ENC_COUNTS_PER_MM)
   { corexy_fault_stop(BOUND_NOT_STRAIGHT); return; }
 
-  pair_new = pc[0] != s_run.seen[0] && pc[1] != s_run.seen[1];
+  if (s_run.post_stop)
+  {
+    if (now - s_run.t0 >= s_run.deadline) { corexy_fault_stop(8u); return; }
+    if (pair_new && pc[0] - s_run.base[0] >= 2u && pc[1] - s_run.base[1] >= 2u)
+    {
+      s_run.seen[0] = pc[0]; s_run.seen[1] = pc[1];
+      if (!s_run.stable || abs_i32(pos[0] - s_run.stable_pos[0]) > quiet ||
+          abs_i32(pos[1] - s_run.stable_pos[1]) > quiet)
+      {
+        s_run.stable = 1u; s_run.stable_t0 = now;
+        s_run.stable_pos[0] = pos[0]; s_run.stable_pos[1] = pos[1];
+      }
+      else if (now - s_run.stable_t0 >= (s_run.path_mode && s_run.path_pen?40u:COREXY_SETTLE_MS))
+      {
+        /* Use the existing position tolerance on both checks. The old extra
+         * 0.15 mm gate can deadlock a stable, acceptable field residual.
+         * With both motor errors <=0.5 mm, each converted XY error is <=0.5 mm. */
+        if (error[0] <= tol && error[1] <= tol) {
+          if(!s_run.path_mode || !s_run.path_pen || Servo_IsWritingReady())s_run.state = COREXY_MOVE_DONE;
+        }
+        else
+        {
+          if(s_run.path_mode && s_run.path_pen) {
+            corexy_fault_stop(8u);BT_Tag("PATH REJECT: encoder drift after pen transition");return;
+          }
+          /* Resume only after stationary feedback; retain the original deadline. */
+          s_run.post_stop = s_run.stable = 0u;
+          s_run.window_t0 = now;
+          s_run.window_pos[0] = pos[0]; s_run.window_pos[1] = pos[1];
+          for (i = 0u; i < 2u; ++i)
+            if (error[i] > tol) s_line_mask |= (uint8_t)(1u << i);
+          (void)line_send(pos, now);
+        }
+      }
+    }
+    return;
+  }
   if (pair_new)
   {
     if (error[0] <= tol && error[1] <= tol &&
         pc[0] - s_run.base[0] >= 2u && pc[1] - s_run.base[1] >= 2u &&
-        (!s_run.line_mode || now-s_run.t0>=s_move_ms))
+        (!s_run.line_mode || now-s_run.t0>=s_move_ms) &&
+        (!s_run.path_mode || s_run.path_travelled>=s_path_plan.distance*0.55f))
     {
+      /* Do not keep streaming new FD commands while waiting for a line to
+       * settle: stop on entering tolerance after the planned trajectory.
+       * Only the post-stop fresh/stable verification can report DONE. */
+      if (s_run.line_mode) { (void)line_begin_stop_check(); return; }
       if (!s_run.stable || abs_i32(pos[0] - s_run.stable_pos[0]) > quiet ||
           abs_i32(pos[1] - s_run.stable_pos[1]) > quiet)
       {
@@ -1336,7 +1737,8 @@ static void run_poll(void)
     if (now - s_run.window_t0 >= 500u)
     {
       if (now - s_run.t0 > s_run.ramp_ms + 500u &&
-          (error[0] > tol || error[1] > tol) &&
+          (error[0] > tol || error[1] > tol ||
+           (s_run.path_mode && s_run.path_travelled<s_path_plan.distance*0.55f)) &&
           abs_i32(pos[0] - s_run.window_pos[0]) < (int32_t)(0.1f * ENC_COUNTS_PER_MM) &&
           abs_i32(pos[1] - s_run.window_pos[1]) < (int32_t)(0.1f * ENC_COUNTS_PER_MM))
       { corexy_fault_stop(BOUND_BY_STALL); return; }
@@ -1346,7 +1748,7 @@ static void run_poll(void)
     s_run.seen[0] = pc[0]; s_run.seen[1] = pc[1];
   }
   if (now - s_run.t0 >= s_run.deadline) corexy_fault_stop(8u);
-  else if(s_run.line_mode && now-s_line_last_send>=LINE_PLAN_UPDATE_MS)
+  else if(s_run.line_mode && pair_new && now-s_line_last_send>=(s_run.path_mode?10u:LINE_PLAN_UPDATE_MS))
     (void)line_send(pos,now);
 }
 
@@ -1356,8 +1758,11 @@ void corexy_poll_status(void)
 {
   static uint8_t poll_step = 0;
   uint32_t now = HAL_GetTick();
-  uint32_t period = (s_bound.armed || corexy_move_busy() || s_cal_state == COREXY_CAL_RUNNING) ?
+  uint32_t period = (s_run.path_mode && corexy_move_busy())?10u:
+                   (s_bound.armed || corexy_move_busy() || s_cal_state == COREXY_CAL_RUNNING) ?
                      BOUND_POLL_MS : COREXY_POLL_MS / 2u;
+
+  if (!cal_service()) return;
 
   CAN_Send_Poll();
   if ((now - s_corexy.last_tick) < period) return;
@@ -1371,6 +1776,18 @@ void corexy_poll_status(void)
   {
     Emm_V5_Read_Sys_Params(EMM_ADDR_A, S_CPOS); HAL_Delay(3u);
     Emm_V5_Read_Sys_Params(EMM_ADDR_B, S_CPOS); HAL_Delay(3u);
+    return;
+  }
+
+  if(s_run.path_mode && corexy_move_busy()) {
+    /* Position pairs at 10 ms cadence; currents every third poll remain well
+     * inside the existing 300 ms feedback guard. No host-dependent timing. */
+    Emm_V5_Read_Sys_Params(EMM_ADDR_A,S_CPOS);HAL_Delay(2u);
+    Emm_V5_Read_Sys_Params(EMM_ADDR_B,S_CPOS);HAL_Delay(2u);
+    if(!s_run.post_stop && (++poll_step%3u)==0u) {
+      Emm_V5_Read_Sys_Params(EMM_ADDR_A,S_CPHA);HAL_Delay(2u);
+      Emm_V5_Read_Sys_Params(EMM_ADDR_B,S_CPHA);HAL_Delay(2u);
+    }
     return;
   }
 
@@ -1476,13 +1893,35 @@ void corexy_rx_parse(uint8_t addr, uint8_t *data, uint8_t len)
 }
 
 #define CAL_PROBE_MAX_MM   300.0f /* 探测目标大于机械行程，接触后由边界检测停止 */
-#define CAL_PROBE_FEED     30.0f /* 当前用户摸边速度，mm/s */
 #define CAL_MIN_SPAN_MM    30.0f /* 防止半路误触发建立异常小的范围 */
 #define CAL_STEP_BEEP_MS   120u
 #define CAL_STEP_GAP_MS    500u
 
+void corexy_cancel_calibration(void)
+{
+  if (s_cal_state != COREXY_CAL_RUNNING) return;
+  s_cal_cancelled = 1u;
+  s_bound.armed = s_bound.hit = 0u;
+  s_bound.fault = 9u;
+  s_retreat_active = 0u;
+  s_motion_fault = 1u;
+  drive_cut_off();
+  BT_Tag("CAL CANCEL: stop requested");
+}
+
+static uint8_t cal_wait(uint32_t ms)
+{
+  while (ms != 0u)
+  {
+    uint32_t slice = ms > 10u ? 10u : ms;
+    if (!cal_service()) return 0u;
+    HAL_Delay(slice); ms -= slice;
+  }
+  return cal_service();
+}
+
 /* 单段验收后播报、提示音和停顿；自检为阻塞调用，屏幕/蓝牙处理会延后。 */
-static void cal_step_done(uint8_t step, const char *what)
+static uint8_t cal_step_done(uint8_t step, const char *what)
 {
   BT_Puts("   step ");
   BT_PutInt((int32_t)step);
@@ -1491,16 +1930,16 @@ static void cal_step_done(uint8_t step, const char *what)
   BT_NewLine();
 
   Buzzer_On();
-  HAL_Delay(CAL_STEP_BEEP_MS);
+  if (!cal_wait(CAL_STEP_BEEP_MS)) { Buzzer_Off(); return 0u; }
   Buzzer_Off();
 
-  HAL_Delay(CAL_STEP_GAP_MS);
+  return cal_wait(CAL_STEP_GAP_MS);
 }
 
 /* 统一四方向探测与回退验收，失败输出BR并交自检终止。 */
 static uint8_t cal_probe(int8_t dx, int8_t dy)
 {
-  uint8_t ok = corexy_probe_to_boundary(dx, dy, CAL_PROBE_MAX_MM, CAL_PROBE_FEED);
+  uint8_t ok = corexy_probe_to_boundary(dx, dy, CAL_PROBE_MAX_MM, COREXY_CAL_PROBE_FEED);
 
   if (ok != 0u)
   {
@@ -1530,6 +1969,7 @@ CoreXY_CalState_t corexy_home_and_calibrate(void)
 {
   float x1, y1, x2, y2, x3, y3, x4, y4;
   float span_x, span_y, x_max, y_max;
+  s_origin_only=0u;
 
   corexy_stop();
   s_run.state = COREXY_MOVE_IDLE;
@@ -1542,16 +1982,19 @@ CoreXY_CalState_t corexy_home_and_calibrate(void)
   s_bound_ms = 0u;
   s_bound_ma = 0u;
   corexy_clear_area();
+  s_cal_cancelled = 0u;
   s_cal_state = COREXY_CAL_RUNNING;
 
   BT_Tag("== CAL REV LINE-CANQ-CUR200: +X retreat, +Y retreat, -X retreat, -Y retreat ==");
-  BT_Puts("CAL CFG PROBE="); BT_PutInt((int32_t)CAL_PROBE_FEED);
+  BT_Puts("CAL CFG PROBE="); BT_PutInt((int32_t)COREXY_CAL_PROBE_FEED);
   BT_Puts("mm/s RETREAT="); BT_PutInt((int32_t)BOUND_RETREAT_FEED);
   BT_Puts("mm/s ACC="); BT_PutInt((int32_t)COREXY_ACC);
   BT_Puts(" CUR_N="); BT_PutInt((int32_t)BOUND_CONFIRM_N); BT_NewLine();
   Buzzer_On();
-  HAL_Delay(80);
+  if (!cal_wait(80u)) { Buzzer_Off(); goto cal_fail; }
   Buzzer_Off();
+
+  if(Servo_MoveToLimit(0u)!=HAL_OK || !cal_wait(SERVO_SETTLE_MS+20u)) goto cal_fail;
 
   if (corexy_feedback_ok() == 0u)
   {
@@ -1563,22 +2006,22 @@ CoreXY_CalState_t corexy_home_and_calibrate(void)
   BT_Tag("== step 1/4: probe +X until boundary, then retreat ==");
   if (cal_probe(+1, 0) == 0u) goto cal_fail;
   corexy_get_pos(&x1, &y1);
-  cal_step_done(1u, "+X wall touched, retreated");
+  if (!cal_step_done(1u, "+X wall touched, retreated")) goto cal_fail;
 
   BT_Tag("== step 2/4: probe +Y until boundary, then retreat ==");
   if (cal_probe(0, +1) == 0u) goto cal_fail;
   corexy_get_pos(&x2, &y2);
-  cal_step_done(2u, "+Y wall touched, retreated");
+  if (!cal_step_done(2u, "+Y wall touched, retreated")) goto cal_fail;
 
   BT_Tag("== step 3/4: probe -X until boundary, then retreat ==");
   if (cal_probe(-1, 0) == 0u) goto cal_fail;
   corexy_get_pos(&x3, &y3);
-  cal_step_done(3u, "-X wall touched, retreated");
+  if (!cal_step_done(3u, "-X wall touched, retreated")) goto cal_fail;
 
   BT_Tag("== step 4/4: probe -Y until boundary, then retreat ==");
   if (cal_probe(0, -1) == 0u) goto cal_fail;
   corexy_get_pos(&x4, &y4);
-  cal_step_done(4u, "-Y wall touched -> at origin corner");
+  if (!cal_step_done(4u, "-Y wall touched -> at origin corner")) goto cal_fail;
 
   span_x = (x1 + BOUND_RETREAT_MM) - (x3 - BOUND_RETREAT_MM);
   span_y = (y2 + BOUND_RETREAT_MM) - (y4 - BOUND_RETREAT_MM);
@@ -1601,13 +2044,15 @@ CoreXY_CalState_t corexy_home_and_calibrate(void)
 
   x_max = span_x - BOUND_RETREAT_MM - CAL_SAFE_MARGIN_MM;
   y_max = span_y - BOUND_RETREAT_MM - CAL_SAFE_MARGIN_MM;
+  Buzzer_On();
+  if (!cal_wait(500u)) { Buzzer_Off(); goto cal_fail; }
+  Buzzer_Off();
+  if(TravelStore_Save(x_max,y_max)==HAL_OK) BT_Tag("TRAVEL SAVED: flash verified");
+  else BT_Tag("TRAVEL SAVE FAILED: this origin is valid; full calibration needed after reboot");
+  if(!cal_service()) goto cal_fail;
   corexy_set_area(x_max, y_max);
-
   BT_Tag("== CAL DONE: origin = bottom-left, soft limits ACTIVE ==");
   BT_Dimensions();
-  Buzzer_On();
-  HAL_Delay(500);
-  Buzzer_Off();
   return s_cal_state;
 
 cal_fail:
@@ -1617,8 +2062,63 @@ cal_fail:
   HAL_Delay(800);
   Buzzer_Off();
   s_cal_state = COREXY_CAL_FAILED;
+  BT_Tag(s_cal_cancelled ? "== CAL CANCELLED: stopped, calibration required ==" :
+                          "== CAL FAILED: calibration required ==");
   return s_cal_state;
 }
+
+uint8_t corexy_get_saved_area(float *x_max, float *y_max)
+{
+  return TravelStore_Load(x_max,y_max);
+}
+
+uint8_t corexy_is_origin_only(void) { return s_origin_only; }
+
+static CoreXY_CalState_t home_saved(uint8_t lift_pen)
+{
+  float x_max, y_max;
+  uint32_t ca, cb, t0;
+  if(!TravelStore_Load(&x_max,&y_max)) {
+    BT_Tag("HOME REJECT: no valid saved travel; run full calibration");
+    return s_cal_state;
+  }
+  s_origin_only=1u;
+  corexy_stop();
+  s_run.state=COREXY_MOVE_IDLE; s_run.launch=0u; s_run.line_mode=0u;
+  s_motion_fault=0u; s_bound.hit=s_bound.fault=0u; s_bound_reason=0u;
+  s_bound_ms=0u; s_bound_ma=0u; corexy_clear_area();
+  s_cal_cancelled=0u; s_cal_state=COREXY_CAL_RUNNING;
+  BT_Tag("== HOME START: saved travel, -X then -Y ==");
+  if(lift_pen && (Servo_MoveToLimit(0u)!=HAL_OK || !cal_wait(SERVO_SETTLE_MS+20u))) goto home_fail;
+  if(!cal_wait(80u) || !corexy_feedback_ok()) goto home_fail;
+  BT_Tag("== home step 1/2: probe -X, then retreat ==");
+  if(!cal_probe(-1,0) || !cal_wait(120u)) goto home_fail;
+  BT_Tag("== home step 2/2: probe -Y, then retreat ==");
+  if(!cal_probe(0,-1) || !cal_wait(120u)) goto home_fail;
+  corexy_set_zero();
+  /* Zero command has no position ACK; require fresh feedback before enabling XY. */
+  s_cal_state=COREXY_CAL_RUNNING;
+  ca=s_pos_count[0]; cb=s_pos_count[1]; t0=HAL_GetTick();
+  while(s_pos_count[0]-ca<2u || s_pos_count[1]-cb<2u ||
+        corexy_get_a_pos_age_ms()>BOUND_SAMPLE_MS || corexy_get_b_pos_age_ms()>BOUND_SAMPLE_MS ||
+        abs_i32(s_corexy.a_read)>(int32_t)(COREXY_POSITION_TOL_MM*ENC_COUNTS_PER_MM) ||
+        abs_i32(s_corexy.b_read)>(int32_t)(COREXY_POSITION_TOL_MM*ENC_COUNTS_PER_MM)) {
+    corexy_poll_status();
+    if(HAL_GetTick()-t0>=600u || !cal_wait(5u)) goto home_fail;
+  }
+  corexy_set_area(x_max,y_max);
+  BT_Tag("== HOME DONE: origin established; saved soft limits ACTIVE ==");
+  BT_Dimensions();
+  return s_cal_state;
+home_fail:
+  corexy_stop(); drive_cut_off(); corexy_clear_area();
+  s_cal_state=COREXY_CAL_FAILED;
+  BT_Tag(s_cal_cancelled ? "== HOME CANCELLED: origin invalid ==" : "== HOME FAILED: origin invalid ==");
+  return s_cal_state;
+}
+
+CoreXY_CalState_t corexy_home_saved(void) { return home_saved(1u); }
+CoreXY_CalState_t corexy_home_saved_at_boot(void) { return home_saved(0u); }
 
 void corexy_get_area(float *x_max, float *y_max)
 {
@@ -1661,6 +2161,14 @@ int32_t corexy_get_b_read(void)  { return s_corexy.b_read; }
 uint8_t corexy_get_a_flag(void)  { return s_corexy.a_flag; }
 uint8_t corexy_get_b_flag(void)  { return s_corexy.b_flag; }
 
+uint16_t corexy_get_current_limit(void)
+{
+  if (s_cal_state == COREXY_CAL_RUNNING || (corexy_move_busy() && s_run.motor_test))
+    return BOUND_CUR_MA;
+  if (corexy_move_busy() && s_run.jog_mode) return COREXY_JOG_CURRENT_MA;
+  if (corexy_move_busy() && s_run.path_mode) return COREXY_WRITING_CURRENT_MA;
+  return COREXY_MOVE_CURRENT_MA;
+}
 uint16_t corexy_get_a_current(void) { return s_cpha_a; }
 uint16_t corexy_get_b_current(void) { return s_cpha_b; }
 uint8_t  corexy_get_a_cur_len(void) { return s_cpha_len_a; }

@@ -2,6 +2,8 @@
    No Windows/CRT dependency: compile as a DLL and invoke from Python ctypes. */
 #include <math.h>
 #include "../hardware/corexy.h"
+
+#define EXPECTED_RETREAT_MM 1.0f
 #define sqrtf host_sqrtf
 #define fabsf host_fabsf
 int _fltused = 0;
@@ -17,7 +19,17 @@ static float host_sqrtf(float v)
 #include "../hardware/corexy.c"
 #include "../hardware/motion.c"
 #include "../hardware/tjc_usart_hmi.c"
+/* The host tests supply the HMI backend independently of the board UART. */
+void Chess_UartRxCallback(UART_HandleTypeDef *uart) { (void)uart; }
+void Chess_UartErrorCallback(UART_HandleTypeDef *uart) { (void)uart; }
+void Chess_Init(void) {}
+void Chess_Poll(void) {}
+/* Production uses separate translation units: keep identically named static
+ * request flags separate in this amalgamated simulation too. */
+#define s_cal_requested host_hmi_cal_requested
 #include "../hardware/hmi.c"
+#undef s_cal_requested
+#include "../hardware/magnet.c"
 #include "../hardware/bt.c"
 #include "../hardware/app.c"
 UART_HandleTypeDef huart2={USART2};
@@ -35,6 +47,82 @@ static KEY_Event_t host_key;
 static uint8_t host_screen_tx[192];
 static uint16_t host_screen_tx_len;
 static uint32_t host_screen_tx_count;
+GPIO_TypeDef host_gpio_a;
+static uint8_t host_pa1_output_initialized_low;
+static uint8_t host_servo_target, host_servo_writes, host_servo_available;
+static uint16_t host_servo_pulse, host_servo_limit[2];
+static uint32_t host_servo_command_tick;
+static uint32_t host_boot_delay, host_boot_start, host_boot_lift_at;
+static uint8_t host_boot_done;
+uint8_t Servo_BootLiftPending(void) { return (uint8_t)(host_boot_delay && !host_boot_done); }
+HAL_StatusTypeDef Servo_PollBootLift(void)
+{
+  if(!host_boot_delay || host_boot_done) return HAL_OK;
+  if(HAL_GetTick()-host_boot_start<host_boot_delay) return HAL_BUSY;
+  host_servo_pulse=2250; ++host_servo_writes; host_boot_done=1;
+  host_boot_lift_at=HAL_GetTick(); return HAL_OK;
+}
+uint8_t Servo_IsSettled(void)
+{ return (uint8_t)(!host_boot_delay || (host_boot_done && HAL_GetTick()-host_boot_lift_at>=320u)); }
+uint8_t Servo_IsWritingReady(void) { return !Servo_BootLiftPending() && HAL_GetTick()-host_servo_command_tick>=SERVO_WRITING_WAIT_MS; }
+uint32_t Servo_GetWritingWaitMs(void) { return SERVO_WRITING_WAIT_MS; }
+static uint8_t host_saved_valid, host_store_enabled;
+static float host_saved_x, host_saved_y;
+uint8_t TravelStore_Load(float *x, float *y)
+{
+  if(!host_saved_valid) return 0u;
+  *x=host_saved_x; *y=host_saved_y; return 1u;
+}
+HAL_StatusTypeDef TravelStore_Save(float x, float y)
+{
+  if(!host_store_enabled) return HAL_ERROR;
+  host_saved_x=x; host_saved_y=y; host_saved_valid=1u; return HAL_OK;
+}
+HAL_StatusTypeDef Servo_SetAngle(int32_t angle_deg)
+{
+  if (!host_servo_available || angle_deg < 0 || angle_deg > (int32_t)SERVO_MAX_ANGLE_DEG)
+    return HAL_ERROR;
+  host_servo_target = (uint8_t)angle_deg;
+  ++host_servo_writes;
+  return HAL_OK;
+}
+uint8_t Servo_GetAngle(void) { return host_servo_target; }
+uint16_t Servo_GetPulse(void) { return host_servo_pulse; }
+uint16_t Servo_GetLimit(uint8_t down) { return host_servo_limit[down != 0u]; }
+HAL_StatusTypeDef Servo_Jog(uint8_t down)
+{
+  if (!host_servo_available) return HAL_BUSY;
+  host_servo_pulse = (uint16_t)(host_servo_pulse + (down ? -SERVO_CAL_STEP_US : SERVO_CAL_STEP_US));
+  ++host_servo_writes;
+  return HAL_OK;
+}
+HAL_StatusTypeDef Servo_SaveLimit(uint8_t down)
+{
+  host_servo_limit[down != 0u] = host_servo_pulse;
+  return HAL_OK;
+}
+HAL_StatusTypeDef Servo_MoveToLimit(uint8_t down)
+{
+  if (!host_servo_available) return HAL_ERROR;
+  if(host_servo_pulse!=Servo_GetLimit(down))host_servo_command_tick=HAL_GetTick();
+  host_servo_pulse = Servo_GetLimit(down);
+  ++host_servo_writes;
+  return HAL_OK;
+}
+void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *config)
+{
+  host_pa1_output_initialized_low = port == GPIOA && config->Pin == GPIO_PIN_1 &&
+    config->Mode == GPIO_MODE_OUTPUT_PP && (port->odr & GPIO_PIN_1) == 0u;
+}
+void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
+{
+  if (state == GPIO_PIN_SET) port->odr |= pin;
+  else port->odr &= ~(uint32_t)pin;
+}
+GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *port, uint16_t pin)
+{
+  return (port->odr & pin) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+}
 void HAL_NVIC_SetPriority(int irq,int priority,int sub) { (void)irq; (void)priority; (void)sub; }
 void HAL_NVIC_EnableIRQ(int irq) { if(irq==37)host_uart_irq[0]=1; if(irq==38)host_uart_irq[1]=1; }
 int HAL_UART_Receive_IT(UART_HandleTypeDef *uart,uint8_t *data,uint16_t len)
@@ -90,6 +178,8 @@ static uint8_t acceleration[2], sync_flag[2];
 static float physical[2], origin[2], remaining[2];
 static uint16_t amps[2];
 static uint32_t starts, unequal_commands;
+static uint32_t host_first_start_tick;
+static uint16_t host_first_start_pulse;
 static uint8_t wall_current, trace[16][2];
 static uint8_t ramp_motion, delayed_retreat_feedback;
 static uint8_t host_wrong_mask;
@@ -127,6 +217,9 @@ void HAL_Delay(uint32_t ms)
     float step[2], na, nb, x, y;
     uint8_t i;
     ++tick;
+#ifdef COREXY_HOST_DELAY_HOOK
+    COREXY_HOST_DELAY_HOOK();
+#endif
     if(host_stop_inject_tick && tick==host_stop_inject_tick)
     {
       uint8_t reply[3]={0xFE,0x02,0x6B};
@@ -152,7 +245,7 @@ void HAL_Delay(uint32_t ms)
       step[i] = (speed * PULLEY_CIRC_MM / 60.0f / 1000.0f) * ENC_COUNTS_PER_MM;
       if (step[i] > remaining[i]) step[i] = remaining[i];
       if (!running[i] || !enabled[i] || skew_motor==3 || (skew_motor == i + 1) ||
-          (retreat_blocked && pulses[i] == 6400u)) step[i] = 0;
+          (retreat_blocked && pulses[i] == (uint32_t)(PULSE_PER_MM * EXPECTED_RETREAT_MM))) step[i] = 0;
       if (direction[i]) step[i] = -step[i];
       if(host_wrong_mask&(1u<<i))step[i]=-step[i];
     }
@@ -168,7 +261,7 @@ void HAL_Delay(uint32_t ms)
         int32_t actual[2];float cross;
         host_path_length+=host_sqrtf((step[0]*step[0]+step[1]*step[1])*0.5f)/ENC_COUNTS_PER_MM;
         actual[0]=(int32_t)(na-origin[0]);actual[1]=(int32_t)(nb-origin[1]);
-        cross=LinePlan_PathError(&s_line_plan,actual);
+        cross=s_run.path_mode?PathPlan_Error(&s_path_plan,tick-s_run.t0,actual):LinePlan_PathError(&s_line_plan,actual);
         if(cross>host_path_error)host_path_error=cross;
       }
       physical[0] = na; physical[1] = nb;
@@ -230,6 +323,7 @@ void Emm_V5_Synchronous_motion(uint8_t addr)
 {
   uint8_t i;
   (void)addr;
+  if(!starts) { host_first_start_tick=tick; host_first_start_pulse=host_servo_pulse; }
   ++synchronizations; ++starts;
   if (!s_run.line_mode && starts % 2 == 0) { retreat_start=tick; motor_rpm[0]=motor_rpm[1]=0; }
   for(i=0;i<2;++i)if(pending[i]) {
@@ -278,12 +372,24 @@ void Buzzer_Off(void) { }
 
 static void reset(void)
 {
+  tick = 1000;
+  host_servo_command_tick=0;
   zero_bytes(&s_corexy, sizeof(s_corexy)); zero_bytes(&s_bound, sizeof(s_bound));
   zero_bytes(&s_run,sizeof(s_run)); Motion_Init(); tjc_init();
   HMI_Init(); host_screen_tx_len=0; host_screen_tx_count=0;
   BT_DiscardInput(); s_len=0;
   HAL_UART_Receive_IT(&huart1,&s_rx_byte,1);
   host_console_len=0; host_console[0]=0;
+  host_servo_target = 0u;
+  host_boot_delay=0u; host_boot_start=tick; host_boot_lift_at=0u; host_boot_done=1u;
+  host_first_start_tick=0u; host_first_start_pulse=0u;
+  s_web_feed=(uint16_t)HMI_MOVE_FEED;
+  host_saved_valid=host_store_enabled=0u; host_saved_x=host_saved_y=0.0f;
+  s_origin_only=0u;
+  host_servo_writes = 0u; host_servo_available = 1u;
+  host_servo_pulse = SERVO_DEFAULT_UP_US;
+  host_servo_limit[0] = SERVO_DEFAULT_UP_US;
+  host_servo_limit[1] = SERVO_DEFAULT_DOWN_US;
   host_bus_off=host_tx_errors=0; host_key=KEY_NONE;
   host_stop_inject=0; host_stop_inject_tick=0;
   s_can_tick=s_can_error_seen=s_recovery_error_seen=0;
@@ -294,7 +400,7 @@ static void reset(void)
   s_cpha_a = s_cpha_b = 0; s_bound_reason = 0;
   s_retreat_active=0;
   s_enabled = s_drv_en = 1; s_cal_state = COREXY_CAL_RUNNING;
-  tick = 1000; automatic = 0; feedback_mask = current_mask = 3;
+  automatic = 0; feedback_mask = current_mask = 3;
   ack_mask=3; s_pos_ack[0]=s_pos_ack[1]=0;
   stop_ack_mask=3; disabled_position_rejections=0;
   s_stop_ack[0]=s_stop_ack[1]=0;
@@ -369,7 +475,8 @@ __declspec(dllexport) int run_case(int which)
   {
     arm();
     for (i=50; i<=1600 && !s_bound.hit; i+=50) sample(i,0,0,1800,1800);
-    return s_bound.hit && s_bound_reason==1 && s_bound_ms<=450;
+    return s_bound.hit && s_bound_reason==1 && s_bound_ms>=BOUND_GRACE_MS &&
+      s_bound_ms<=BOUND_GRACE_MS+BOUND_CONFIRM_N*50u;
   }
   if (which == 5) /* A single reused high-current packet cannot count three times. */
   {
@@ -407,8 +514,8 @@ __declspec(dllexport) int run_case(int which)
     physical[1]=(-60.0f+50.0f)*ENC_COUNTS_PER_MM;
     corexy_poll_status(); HAL_Delay(60); corexy_poll_status();
     if (corexy_home_and_calibrate()!=COREXY_CAL_DONE) return 0;
-    return !unequal_commands && starts==8 && s_x_max>160 && s_x_max<165 &&
-      s_y_max>140 && s_y_max<145;
+    return !unequal_commands && starts==8 && s_x_max>167 && s_x_max<169 &&
+      s_y_max>147 && s_y_max<149;
   }
   if (which == 10) /* Retreat command received but mechanically not executed. */
   {
@@ -489,8 +596,8 @@ __declspec(dllexport) int run_case(int which)
     corexy_poll_status(); HAL_Delay(60); corexy_poll_status();
     if(corexy_home_and_calibrate()!=COREXY_CAL_DONE || starts!=8 || unequal_commands) return 0;
     for(i=0;i<8;++i) if(trace[i][0]!=expected_dirs[i][0] || trace[i][1]!=expected_dirs[i][1]) return 0;
-    return s_bound_reason==1 && host_fabsf(-(physical[0]+physical[1])*0.5f/ENC_COUNTS_PER_MM-5)<1 &&
-      host_fabsf(-(physical[0]-physical[1])*0.5f/ENC_COUNTS_PER_MM-5)<1;
+    return s_bound_reason==1 && host_fabsf(-(physical[0]+physical[1])*0.5f/ENC_COUNTS_PER_MM-EXPECTED_RETREAT_MM)<1 &&
+      host_fabsf(-(physical[0]-physical[1])*0.5f/ENC_COUNTS_PER_MM-EXPECTED_RETREAT_MM)<1;
   }
   if(which == 22) /* 200mA exactly is not above threshold; 201mA on B alone is. */
   {
@@ -541,8 +648,8 @@ __declspec(dllexport) int run_case(int which)
     physical[0]=-110*ENC_COUNTS_PER_MM; physical[1]=-10*ENC_COUNTS_PER_MM;
     corexy_poll_status(); HAL_Delay(60); corexy_poll_status();
     return corexy_home_and_calibrate()==COREXY_CAL_DONE && starts==8 && !unequal_commands &&
-      host_fabsf(-(physical[0]+physical[1])*0.5f/ENC_COUNTS_PER_MM-5)<1 &&
-      host_fabsf(-(physical[0]-physical[1])*0.5f/ENC_COUNTS_PER_MM-5)<1;
+      host_fabsf(-(physical[0]+physical[1])*0.5f/ENC_COUNTS_PER_MM-EXPECTED_RETREAT_MM)<1 &&
+      host_fabsf(-(physical[0]-physical[1])*0.5f/ENC_COUNTS_PER_MM-EXPECTED_RETREAT_MM)<1;
   }
   if(which >= 30 && which <= 33)
   {
@@ -565,7 +672,7 @@ __declspec(dllexport) int run_case(int which)
     if (which==35)
       return !corexy_probe_to_boundary(1,0,300,20) && starts==1 && s_bound.fault==3 && !s_drv_en;
     return corexy_probe_to_boundary(1,0,300,20) && starts==2 && !unequal_commands &&
-      host_fabsf(-(physical[0]+physical[1])*0.5f/ENC_COUNTS_PER_MM-165)<1;
+      host_fabsf(-(physical[0]+physical[1])*0.5f/ENC_COUNTS_PER_MM-(170.0f-EXPECTED_RETREAT_MM))<1;
   }
   return 0;
 }
@@ -575,3 +682,6 @@ __declspec(dllexport) const char *get_host_console(void) { return host_console; 
 #include "motion_cases.c"
 #include "line_cases.c"
 #include "marker_cases.c"
+#include "home_cases.c"
+#include "feed_cases.c"
+#include "path_cases.c"

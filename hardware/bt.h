@@ -14,6 +14,8 @@ extern "C" {
 
 void BT_Init(void);
 void BT_Poll(void);
+uint8_t BT_TakeCalibrationRequest(void); /* 主循环复用KEY1自检，不在串口解析中递归执行 */
+uint32_t BT_StopSequence(void); /* 自检提示/恢复期间也不能丢掉已经处理的停止请求 */
 void BT_DiscardInput(void);
 void BT_UartRxCallback(UART_HandleTypeDef *uart);
 void BT_UartErrorCallback(UART_HandleTypeDef *uart);
@@ -26,6 +28,7 @@ void BT_Tag(const char *tag); /* 单独输出一行，会清空当前拼接缓�
 void BT_NewLine(void);
 
 void BT_Status(void);
+void BT_ReportServo(void);
 
 void BT_Dimensions(void);
 

@@ -9,6 +9,7 @@ typedef struct { void *Instance; } UART_HandleTypeDef;
 #define UART_FLAG_TC 1
 #define RESET 0
 #define HAL_OK 0
+typedef int HAL_StatusTypeDef;
 #define __HAL_UART_GET_FLAG(u, f) 1
 static uint32_t host_irq_mask;
 static uint32_t __get_PRIMASK(void) { return host_irq_mask; }

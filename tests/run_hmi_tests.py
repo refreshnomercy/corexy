@@ -40,6 +40,13 @@ driver.host_send_position.restype = ctypes.c_uint8
 driver.host_map_actual.argtypes = [ctypes.c_float] * 4 + [ctypes.POINTER(ctypes.c_uint16)] * 2
 driver.host_map_actual.restype = ctypes.c_uint8
 POSITION_REQUEST = bytes.fromhex('55 50 01 FF FF FF')
+END = b'\xff\xff\xff'
+driver.host_chess_event.restype = ctypes.c_void_p
+driver.host_chess_accept.argtypes = [ctypes.c_uint8]
+driver.host_chess_publish.argtypes = [ctypes.c_uint8, ctypes.c_char_p, ctypes.c_uint8,
+                                      ctypes.c_int32, ctypes.c_uint8]
+for name in ('publish', 'starts', 'confirms', 'cancels', 'confirm_sid', 'cancel_sid'):
+    getattr(driver, 'host_chess_' + name).restype = ctypes.c_uint8
 
 
 def tx_bytes():
@@ -287,7 +294,7 @@ class HmiReceiveTests(unittest.TestCase):
 
     def test_startup_reports_region_and_protocol(self):
         driver.host_hmi_init()
-        self.assertIn('HMI POSITION: direct line, 50.00mm/s; latest pending click wins', output())
+        self.assertIn('HMI POSITION: direct line, 20.00mm/s; latest pending click wins', output())
         self.assertIn('HMI REGION X=20 Y=20 W=470 H=420', output())
 
 
@@ -436,6 +443,216 @@ class ActualMarkerTests(unittest.TestCase):
         driver.host_tx_complete(2)
         self.assertEqual(driver.host_send_text(b'Ready'), 1)
         self.assertEqual(tx_bytes(), b't0.txt="Ready"\xff\xff\xff')
+
+
+def chess_frame(cmd, *data):
+    return bytes((0x55, cmd, *data)) + END
+
+
+def chess_reply(sid, board=0, state=0, ms=-1, step=None):
+    commands = [f'rx.val={sid}', f'board.val={board}', f'state.val={state}', f'ms.val={ms}']
+    if step is not None:
+        commands.append(f'step.val={step}')
+    commands.append('click apply,0')
+    return b''.join(line.encode('ascii') + END for line in commands)
+
+
+class ChessProtocolTests(unittest.TestCase):
+    def setUp(self):
+        driver.host_init()
+        driver.host_chess_bind()
+
+    def poll_frame(self, cmd, *data):
+        receive(chess_frame(cmd, *data))
+        driver.host_poll()
+
+    def complete(self):
+        driver.host_tx_complete(2)
+        driver.host_poll()
+
+    def publish(self, sid, cells='000000000', state=0, ms=-1, step=0):
+        return driver.host_chess_publish(sid, bytes(map(int, cells)), state, ms, step)
+
+    def start_player_turn(self, sid):
+        self.poll_frame(0x72, sid, 1, 0)
+        self.assertEqual(self.publish(sid, state=2), 1)
+        self.complete()  # initial waiting snapshot finishes, player snapshot starts
+        self.assertEqual(tx_bytes(), chess_reply(sid, state=2))
+        self.complete()  # player snapshot finishes, HMI can acknowledge
+
+    def test_split_specified_place_preserves_targets_and_legacy_frames(self):
+        packet = chess_frame(0x71, 0x55, 1, 2, 1, 3, 9)
+        for byte in packet[:-1]:
+            receive(bytes([byte]))
+            driver.host_poll()
+            self.assertEqual(driver.host_chess_starts(), 0)
+        receive(packet[-1:] + FRAME)
+        driver.host_poll()
+        self.assertEqual(driver.host_chess_starts(), 1)
+        self.assertEqual(ctypes.string_at(driver.host_chess_event(), 7), packet[1:-3])
+        self.assertIn('ok', output())
+        self.assertEqual(tx_bytes(), chess_reply(85, step=0))
+
+    def test_interleaved_legacy_opcodes_keep_their_types_and_values(self):
+        receive(POSITION_REQUEST + touch(255, 489) + chess_frame(0x72, 1, 0, 0) +
+                chess_frame(0x4D, 4) + chess_frame(0x43, 1) +
+                chess_frame(0x4A, *struct.pack('<HH', 599, 458)) + FRAME)
+        self.assertEqual([take_event() for _ in range(8)], [
+            (3, 0, 0), (2, 255, 489), (8, 0, 0), (5, 4, 0),
+            (4, 0, 0), (6, 599, 458), (1, 0, 0), (0, 0, 0),
+        ])
+
+    def test_start_fields_must_match_mode_and_targets_must_be_distinct(self):
+        bad_frames = [
+            (0x71, 1, 0, 4, 0, 0, 0), (0x71, 1, 0, 5, 1, 0, 0),
+            (0x71, 1, 1, 1, 1, 3, 9), (0x71, 1, 1, 1, 0, 3, 9),
+            (0x71, 1, 1, 1, 2, 3, 10), (0x71, 1, 2, 1, 2, 3, 9),
+            (0x72, 1, 0, 10), (0x72, 1, 1, 5), (0x72, 1, 2, 0),
+            (0x72, 0, 0, 0), (0x71, 255, 0, 5, 0, 0, 0),
+        ]
+        for fields in bad_frames:
+            with self.subTest(fields=fields):
+                receive(chess_frame(*fields) + FRAME)
+                self.assertEqual(take_event(), (1, 0, 0))
+                self.assertEqual(driver.host_length(), 0)
+        receive(chess_frame(0x71, 6, 1, 1, 2) + FRAME)  # truncated place frame
+        self.assertEqual(take_event(), (1, 0, 0))
+        receive(chess_frame(0x72, 6, 0, 9)[:-1] + FRAME)  # bad final FF
+        self.assertEqual(take_event(), (1, 0, 0))
+        self.assertEqual(driver.host_tx_starts(), 0)
+
+    def test_center_place_progress_and_terminal_snapshot(self):
+        self.poll_frame(0x71, 254, 0, 5, 0, 0, 0)
+        self.assertEqual(ctypes.string_at(driver.host_chess_event(), 7), b'q\xfe\0\x05\0\0\0')
+        self.assertEqual(tx_bytes(), chess_reply(254, step=0))
+        self.assertEqual(self.publish(254, state=1, ms=150, step=1), 1)
+        self.complete()
+        self.assertEqual(tx_bytes(), chess_reply(254, state=1, ms=150, step=1))
+        self.assertEqual(self.publish(254, '000010000', 2, 1234, 1), 1)
+        self.complete()
+        self.assertEqual(tx_bytes(), chess_reply(254, 10000, 2, 1234, 1))
+        self.assertEqual(self.publish(254), 0)
+        self.poll_frame(0x74, 254)
+        self.assertEqual(driver.host_chess_cancels(), 0)
+
+    def test_missing_or_rejecting_backend_reports_failure_without_actuation(self):
+        driver.host_init()  # real firmware has no bound vision/motion backend
+        self.poll_frame(0x71, 1, 0, 5, 0, 0, 0)
+        self.assertEqual(tx_bytes(), chess_reply(1, state=3, step=0))
+        self.complete()
+        self.poll_frame(0x72, 2, 0, 5)
+        self.assertEqual(tx_bytes(), chess_reply(2, state=7))
+        self.complete()
+        driver.host_chess_bind()
+        driver.host_chess_accept(0)
+        self.poll_frame(0x72, 3, 0, 0)
+        self.assertEqual(tx_bytes(), chess_reply(3, state=7))
+        self.assertEqual(driver.host_targets(), 0)
+
+    def test_both_start_choices_and_live_snapshot_without_step(self):
+        self.poll_frame(0x72, 8, 0, 9)
+        self.assertEqual(ctypes.string_at(driver.host_chess_event(), 4), b'r\x08\0\x09')
+        self.assertEqual(self.publish(8, '020010200', 2, 2147483647), 1)
+        self.complete()
+        self.assertEqual(tx_bytes(), chess_reply(8, 20010200, 2, 2147483647))
+        self.poll_frame(0x72, 9, 1, 0)
+        self.assertEqual(ctypes.string_at(driver.host_chess_event(), 4), b'r\x09\x01\0')
+        self.assertEqual(driver.host_chess_cancel_sid(), 8)
+        self.complete()
+        self.assertEqual(tx_bytes(), chess_reply(9))
+
+    def test_bad_snapshot_does_not_modify_pending_data(self):
+        self.poll_frame(0x72, 8, 0, 9)
+        self.assertEqual(self.publish(7), 0)
+        self.assertEqual(self.publish(8, '003000000'), 0)
+        self.assertEqual(self.publish(8, state=9), 0)
+        self.assertEqual(self.publish(8, ms=-2), 0)
+        self.assertEqual(self.publish(8, step=1), 0)
+        self.complete()
+        self.assertEqual(driver.host_tx_starts(), 1)
+
+    def test_busy_or_error_retries_latest_snapshot_without_changing_inflight_data(self):
+        request_position()
+        old = tx_bytes()
+        self.poll_frame(0x71, 10, 0, 5, 0, 0, 0)
+        self.assertEqual(self.publish(10, state=1, ms=80, step=1), 1)
+        self.assertEqual(tx_bytes(), old)
+        driver.host_tx_complete(2)
+        for code in (1, 2):
+            driver.host_tx_result(code)
+            driver.host_poll()
+            self.assertEqual(driver.host_tx_starts(), 1)
+        driver.host_tx_result(0)
+        driver.host_poll()
+        self.assertEqual(tx_bytes(), chess_reply(10, state=1, ms=80, step=1))
+
+    def test_confirmation_waits_for_checking_tx_and_rearms_after_player_snapshot(self):
+        self.start_player_turn(11)
+        self.poll_frame(0x73, 10)
+        self.assertEqual(driver.host_chess_confirms(), 0)
+        receive(chess_frame(0x73, 11) * 2)
+        driver.host_poll()
+        self.assertEqual(tx_bytes(), chess_reply(11, state=3))
+        self.assertEqual(self.publish(11, state=2), 0)
+        self.assertEqual(driver.host_chess_confirms(), 0)
+        self.complete()
+        self.assertEqual(driver.host_chess_confirms(), 1)
+        self.assertEqual(driver.host_chess_confirm_sid(), 11)
+        self.poll_frame(0x73, 11)
+        self.assertEqual(driver.host_chess_confirms(), 1)
+        self.assertEqual(self.publish(11, '100000000', 2, 90), 1)
+        driver.host_poll()
+        self.assertEqual(tx_bytes(), chess_reply(11, 100000000, 2, 90))
+        self.complete()
+        self.poll_frame(0x73, 11)
+        self.complete()
+        self.assertEqual(driver.host_chess_confirms(), 2)
+
+    def test_aborted_checking_transfer_retries_before_confirming(self):
+        self.start_player_turn(3)
+        self.poll_frame(0x73, 3)
+        driver.host_tx_abort()
+        driver.host_tx_result(1)
+        driver.host_poll()
+        self.assertEqual(driver.host_chess_confirms(), 0)
+        driver.host_tx_result(0)
+        driver.host_poll()
+        self.assertEqual(tx_bytes(), b'rx.val=3' + END + chess_reply(3, state=3))
+        self.complete()
+        self.assertEqual(driver.host_chess_confirms(), 1)
+
+    def test_cancel_ignores_wrong_session_and_preempts_pending_confirm(self):
+        self.start_player_turn(4)
+        self.poll_frame(0x74, 5)
+        self.assertEqual(driver.host_chess_cancels(), 0)
+        self.poll_frame(0x73, 4)
+        driver.host_tx_complete(2)
+        self.poll_frame(0x74, 4)
+        self.assertEqual(driver.host_chess_confirms(), 0)
+        self.assertEqual(driver.host_chess_cancels(), 1)
+        self.assertEqual(driver.host_chess_cancel_sid(), 4)
+        self.assertEqual(self.publish(4, state=1), 0)
+        self.poll_frame(0x74, 4)
+        self.assertEqual(driver.host_chess_cancels(), 1)
+
+    def test_replacement_invalidates_unsent_old_snapshot_and_deduplicates_start(self):
+        self.poll_frame(0x71, 1, 0, 5, 0, 0, 0)
+        self.assertEqual(self.publish(1, '000010000', 1, 150, 1), 1)
+        self.poll_frame(0x71, 1, 0, 5, 0, 0, 0)
+        self.assertEqual(driver.host_chess_starts(), 1)
+        self.poll_frame(0x72, 2, 1, 0)
+        self.assertEqual(driver.host_chess_starts(), 2)
+        self.assertEqual(driver.host_chess_cancel_sid(), 1)
+        self.assertEqual(self.publish(1), 0)
+        self.complete()
+        self.assertEqual(tx_bytes(), chess_reply(2))
+
+    def test_manual_stop_cancels_backend_and_reports_failure_to_current_page(self):
+        self.poll_frame(0x72, 1, 1, 0)
+        driver.host_discard()
+        self.assertEqual(driver.host_chess_cancel_sid(), 1)
+        self.complete()
+        self.assertEqual(tx_bytes(), chess_reply(1, state=7))
 
 
 if __name__ == '__main__':
