@@ -2,6 +2,8 @@
 
 DNBM 3.1 是基于 STM32F103、双 CAN 闭环步进驱动器、淘晶驰串口屏和亚博 K230 的 CoreXY 平台。本包包含三子棋抓放与对弈、手动定位和写字接口。
 
+[项目介绍与制作记录](docs/dnbm-3.1/README.md) · [原理图与接线](docs/dnbm-3.1/hardware.md) · [BOM](docs/dnbm-3.1/DNBM-3.1-BOM.xlsx) · [成果演示视频](https://github.com/refreshnomercy/corexy/releases/download/dnbm-3.1-20261129/DNBM-3.1-Demo-20261129.mp4)
+
 ## 从哪里开始
 
 本次源码快照见 [DNBM 3.1 版本标签](https://github.com/refreshnomercy/corexy/tree/dnbm-3.1-20261129)。发布附件见仓库的 [Releases](https://github.com/refreshnomercy/corexy/releases) 页面。
@@ -24,7 +26,7 @@ DNBM 3.1 是基于 STM32F103、双 CAN 闭环步进驱动器、淘晶驰串口�
 | CAN | PB8 RX，PB9 TX，经板载收发器 | 接驱动器 CANH/CANL，1 Mbps，地址 A=1、B=2 |
 | 磁铁和舵机 | PA1 磁铁开关，PB3 / TIM2_CH2 舵机 PWM | 按原理图接到对应驱动端和舵机信号端 |
 
-串口 TX/RX 交叉且共地，电平及供电按各模块规格和原理图接线。CAN 驱动器应答模式设为 `nReceive` 或 `nBoth`。烧录前确认机型和供电。先检查舵机升降和有效行程，再联调带电磁铁的抓放，保持滑台路径净空。
+串口 TX/RX 交叉且共地，按 [PCB 焊盘网表与固件引脚对照](docs/dnbm-3.1/hardware.md#接口对照) 接线。当前 PCB 的 CAN 收发器供电与器件规格存在差异，装板前先核对 [CAN 章节](docs/dnbm-3.1/hardware.md#can-与双电机)。CAN 驱动器应答模式设为 `nReceive` 或 `nBoth`。先检查舵机升降和有效行程，再联调带电磁铁的抓放，保持滑台路径净空。
 
 1. STM32 上电后，有已保存行程时可能自动寻原点。首次装机用 KEY1 或调试串口发送 `C` 加换行，完成四边自检。确认每次确实碰到边界，最后有 `CAL DONE`，并将日志里的实测行程与机械尺寸核对。
 2. 先让 K230 在 CanMV IDE 出图、识别并锁定棋盘。相机或棋盘安装位置改变后要重新做像素到机械坐标的标定，再允许自动抓放。
