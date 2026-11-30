@@ -44,6 +44,8 @@ DNBM 3.1 从 CoreXY 写字平台发展而来，保留平面定位机构，把工
 
 ## 6. 成果演示
 
+https://github.com/user-attachments/assets/9bfd090e-2311-4996-abff-5e8ba88a032e
+
 [下载 11 月 29 日的原视频](https://github.com/refreshnomercy/corexy/releases/download/dnbm-3.1-20261129/DNBM-3.1-Demo-20261129.mp4) · 约 1 分 37 秒 · 1080p / 60 fps。片中包含电控介绍、Fusion 动画和实物对弈片段。
 
 ![样机三子棋演示画面](media/prototype-demo.jpg)

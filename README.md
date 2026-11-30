@@ -2,7 +2,17 @@
 
 DNBM 3.1 是基于 STM32F103、双 CAN 闭环步进驱动器、淘晶驰串口屏和亚博 K230 的 CoreXY 平台。本包包含三子棋抓放与对弈、手动定位和写字接口。
 
-[项目介绍与制作记录](docs/dnbm-3.1/README.md) · [原理图与接线](docs/dnbm-3.1/hardware.md) · [BOM](docs/dnbm-3.1/DNBM-3.1-BOM.xlsx) · [成果演示视频](https://github.com/refreshnomercy/corexy/releases/download/dnbm-3.1-20261129/DNBM-3.1-Demo-20261129.mp4)
+[项目介绍与制作记录](docs/dnbm-3.1/README.md) · [原理图与接线](docs/dnbm-3.1/hardware.md) · [BOM](docs/dnbm-3.1/DNBM-3.1-BOM.xlsx)
+
+## 整机与成果演示
+
+| Fusion 整机总装 | 实物对弈 |
+| --- | --- |
+| ![DNBM 3.1 Fusion 整机总装](docs/dnbm-3.1/media/fusion-assembly.jpg) | ![DNBM 3.1 样机三子棋对弈](docs/dnbm-3.1/media/prototype-demo.jpg) |
+
+https://github.com/user-attachments/assets/9bfd090e-2311-4996-abff-5e8ba88a032e
+
+[下载 1080p / 60 fps 原视频](https://github.com/refreshnomercy/corexy/releases/download/dnbm-3.1-20261129/DNBM-3.1-Demo-20261129.mp4)
 
 ## 从哪里开始
 
